@@ -240,26 +240,26 @@ class ScraperConfig:
         {
             "origin": "Florence FLR",
             "destination": "Barcelona BCN",
-            "date": "2027-08-08",
+            "date": "2027-07-31",
             "adults": 2,
             "cabin_class": "economy",
-            "notes": "佛罗伦萨 → 巴塞罗那",
+            "notes": "佛罗伦萨 → 巴塞罗那（衔接 07-31 退房/入住）",
         },
         {
             "origin": "Pisa PSA",
             "destination": "Barcelona BCN",
-            "date": "2027-08-08",
+            "date": "2027-07-31",
             "adults": 2,
             "cabin_class": "economy",
-            "notes": "比萨 → 巴塞罗那（备选）",
+            "notes": "比萨 → 巴塞罗那（备选，衔接 07-31 退房/入住）",
         },
         {
             "origin": "Madrid MAD",
             "destination": "Hong Kong HKG",
-            "date": "2027-08-15",
+            "date": "2027-08-06",
             "adults": 2,
             "cabin_class": "economy",
-            "notes": "马德里 → 香港",
+            "notes": "马德里 → 香港（衔接 08-06 马德里退房返程）",
         },
     ]
 
