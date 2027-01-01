@@ -1,500 +1,580 @@
 """
-Streamlit 数据可视化看板 —— 酒店房源监控
-读取 booking_data.db，提供城市 / 时间 / 价格筛选，散点图（价格 × AI 评分）+ 数据表格
+Streamlit 选房拍板工作台 (V7)
+读取 booking_data.db 最新口径 (schema_version >= 2) 数据：
+  - 顶部一键切换「👤 1人独行（青旅 vs 独立房）」与「👥 2人结伴（纯独立房 + 独卫）」
+  - 实时试算全程 6 城 17 晚含税总预算、单晚均价、人均每晚及备选降价提醒
+  - 按行程顺序展示每城 Top 3 横向 PK 决策卡（含税单晚价、距火车站精确距离、电梯/存包/地铁/含早徽章、亮点与排雷）
+  - 支持「⭐ 加入备选 / ❌ 淘汰隐藏」持久化标记（跨抓取周期保留）
+  - 折叠面板提供帕累托性价比散点图、历史价格走势与明细导出；保留机票监控 Tab
 """
 
-import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime
+import math
 from pathlib import Path
+import sqlite3
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
 from config import ScraperConfig
-from database import get_latest_flight_prices, get_flight_record_count
+from database import (
+    get_flight_record_count,
+    get_latest_flight_prices,
+    get_latest_v2_hotels,
+    init_db,
+    set_hotel_preference,
+)
 
-# ==================== 页面设置 & CSS 样式覆写 ====================
+# ==================== 页面配置 & CSS 样式覆写 ====================
 st.set_page_config(
-    page_title="酒店房源监控看板",
+    page_title="欧洲6城选房决策工作台",
     page_icon="🏨",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# 隐藏 Streamlit 默认顶部菜单栏和底部标志 + 微调样式
 st.markdown("""
 <style>
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
 
-    /* 侧边栏 expander 间距紧凑 */
     [data-testid="stSidebar"] .stExpander {
-        margin-bottom: 0.25rem;
+        margin-bottom: 0.3rem;
     }
-
-    /* 指标数值加粗 */
     [data-testid="stMetricValue"] {
         font-weight: 700;
     }
-
-    /* container 区块间距 */
     .stContainer {
-        margin-bottom: 1.5rem;
+        margin-bottom: 1.1rem;
+    }
+    .badge-pill {
+        display: inline-block;
+        padding: 2px 8px;
+        margin: 2px 4px 2px 0;
+        border-radius: 12px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background-color: rgba(49, 130, 206, 0.14);
+    }
+    .badge-warn {
+        background-color: rgba(229, 62, 62, 0.15);
+        color: #c53030;
+    }
+    .badge-good {
+        background-color: rgba(56, 161, 105, 0.16);
+        color: #276749;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# ==================== 辅助函数 ====================
+CFG = ScraperConfig()
+DB_PATH = init_db(str(Path(__file__).parent / CFG.db_file))
+BRIEF_PATH = Path(__file__).parent / CFG.brief_file
 
-def _parse_price(val):
-    """将 price_cny 字符串解析为 float"""
-    if pd.isna(val) or val == "N/A":
-        return None
+
+# ==================== 辅助与排序函数 ====================
+
+def _fmt_cny(val) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    return f"¥{float(val):,.0f}"
+
+
+def _composite_score(rec: dict) -> float:
+    """融合 AI 横向评分与客观性价比分"""
+    ai_val = None
     try:
-        return float(str(val).replace(",", "").replace("¥", "").replace("CN", "").strip())
+        if rec.get("ai_score") not in (None, "N/A", ""):
+            ai_val = float(rec["ai_score"])
     except (ValueError, TypeError):
-        return None
+        ai_val = None
+    v_sc = float(rec.get("value_score") or 0.0)
+    return round(0.55 * ai_val + 0.45 * v_sc, 2) if ai_val is not None else round(v_sc, 2)
 
 
-def _parse_score(val):
-    """将评分字符串解析为 float"""
-    if pd.isna(val) or val == "N/A":
-        return None
-    try:
-        return float(str(val).strip())
-    except (ValueError, TypeError):
-        return None
+def _rank_key(rec: dict) -> float:
+    pref_boost = 100.0 if rec.get("pref_status") == "shortlist" else 0.0
+    return pref_boost + _composite_score(rec)
 
 
-def _build_date_slider(df, date_col, label, fmt):
-    """通用日期范围 slider 工厂 —— 返回 (lo, hi) 或 None"""
-    valid = df[date_col].dropna()
-    if valid.empty:
-        return None
-    lo = valid.min().to_pydatetime()
-    hi = valid.max().to_pydatetime()
-    if lo == hi:
-        lo -= timedelta(days=1)
-        hi += timedelta(days=1)
-    return st.sidebar.slider(label, min_value=lo, max_value=hi, value=(lo, hi), format=fmt)
-
-
-def _fmt_price(x):
-    """将数值格式化为 ¥1,234 风格"""
-    return f"¥{x:,.0f}" if pd.notna(x) else "N/A"
-
-
-def _fmt_score(x, decimals=1):
-    """将评分格式化为保留 1 位小数"""
-    return f"{x:.{decimals}f}" if pd.notna(x) else "N/A"
-
-
-# ==================== 配置 & 缓存数据加载 ====================
-
-@st.cache_data
-def get_config_cities() -> list[str]:
-    """从 ScraperConfig 中提取城市名称列表（保持旅行计划顺序）"""
-    config = ScraperConfig()
-    cities = []
-    for task in config.CITY_TASKS:
-        city = task.get("city", "")
-        if city and city not in cities:
-            cities.append(city)
-    return cities
-
-
-CONFIG_CITIES = get_config_cities()
-DB_PATH = str(Path(__file__).parent / "booking_data.db")
-
-
-@st.cache_data(ttl=60)
-def load_hotel_data(db_path: str) -> pd.DataFrame:
-    """从 SQLite 读取全部酒店记录，预处理派生列"""
-    if not Path(db_path).exists():
-        return pd.DataFrame()
-
+def _load_hotel_history(db_path: str, city: str, adults: int, hotel_name: str) -> pd.DataFrame:
     conn = sqlite3.connect(db_path)
     try:
-        cur = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='hotels'"
+        df_h = pd.read_sql_query(
+            """
+            SELECT scraped_at, nightly_price_cny, final_total_cny, review_score
+            FROM hotels
+            WHERE schema_version >= ? AND city = ? AND adults = ? AND hotel_name = ?
+            ORDER BY scraped_at ASC
+            """,
+            conn,
+            params=(CFG.SCHEMA_VERSION, city, adults, hotel_name),
         )
-        if cur.fetchone() is None:
-            return pd.DataFrame()
-        df = pd.read_sql_query("SELECT * FROM hotels ORDER BY id DESC", conn)
+        return df_h
     finally:
         conn.close()
 
-    if df.empty:
-        return df
 
-    # ---- 派生数值列 ----
-    df["price_num"] = df["price_cny"].apply(_parse_price)
-    df["score_num"] = df["review_score"].apply(_parse_score)
-
-    if "ai_score" in df.columns:
-        df["ai_score_num"] = df["ai_score"].apply(_parse_score)
-    else:
-        df["ai_score_num"] = None
-
-    if "location_score" in df.columns:
-        df["location_score_num"] = df["location_score"].apply(_parse_score)
-    else:
-        df["location_score_num"] = None
-
-    # ---- 日期列 ----
-    df["scraped_at_dt"] = pd.to_datetime(df["scraped_at"], errors="coerce")
-    df["checkin_dt"] = pd.to_datetime(df["checkin"], errors="coerce")
-    df["checkout_dt"] = pd.to_datetime(df["checkout"], errors="coerce")
-
-    return df
+def _update_pref_and_notify(city: str, hotel_name: str, new_status: str, msg: str):
+    with st.spinner("正在保存选房标记 …"):
+        set_hotel_preference(DB_PATH, city, hotel_name, new_status)
+    st.toast(msg, icon="✅")
+    st.rerun()
 
 
 # ==================== 数据加载（带 spinner + toast） ====================
 
-with st.spinner("🔄 正在从数据库加载酒店数据 …"):
-    df = load_hotel_data(DB_PATH)
-
-if not df.empty:
-    st.toast(f"✅ 数据加载完成，共 {len(df):,} 条酒店记录", icon="✅")
-
-# ==================== 城市名称中英文映射 ====================
-
-CITY_NAME_MAP = {
-    "Paris Chatelet": "巴黎",
-    "Avignon City Centre": "阿维尼翁",
-    "La Spezia": "五渔村（拉斯佩齐亚）",
-    "Florence Santa Maria Novella": "佛罗伦萨",
-    "Barcelona City Centre": "巴塞罗那",
-    "Madrid City Centre": "马德里",
+city_keys = [t["city"] for t in CFG.CITY_TASKS]
+city_cn_map = {
+    t["city"]: t.get("city_cn") or CFG.CITY_PROFILES.get(t["city"], {}).get("city_cn", t["city"])
+    for t in CFG.CITY_TASKS
 }
 
-# 仅保留当前 CITY_TASKS 里的 6 个城市数据，排除已删除的旧城市历史记录
-if not df.empty:
-    df = df[df["city"].isin(CONFIG_CITIES)].copy()
-    if not df.empty:
-        df["city"] = df["city"].map(CITY_NAME_MAP).fillna(df["city"])
+with st.spinner("🔄 正在加载最新选房决策快照与历史价格 …"):
+    all_snapshots = get_latest_v2_hotels(
+        DB_PATH, cities=city_keys, schema_version=CFG.SCHEMA_VERSION
+    )
 
-# 同步翻译 CONFIG_CITIES（供侧边栏筛选使用）
-CONFIG_CITIES_CN = [CITY_NAME_MAP.get(c, c) for c in CONFIG_CITIES]
+if "loaded_toast_shown" not in st.session_state:
+    st.toast(f"✅ 选房数据已就绪，当前有效入围快照 {len(all_snapshots)} 条", icon="🏨")
+    st.session_state["loaded_toast_shown"] = True
 
-# ==================== 侧边栏 —— 筛选面板 ====================
+# ==================== 侧边栏筛选控制 ====================
 
 with st.sidebar:
-    st.header("🔍 数据筛选")
+    st.header("🎛️ 选房过滤与偏好")
 
-    # ---- 全局搜索 ----
-    search_query = st.sidebar.text_input("🔍 全局搜索", "")
+    adults_mode = st.radio(
+        "👥 出行人数视角",
+        options=[1, 2],
+        index=1,
+        format_func=lambda x: "👤 1人独行 (青旅 vs 独立房)" if x == 1 else "👥 2人结伴 (纯独立房+独卫)",
+    )
 
-    # ---- 城市选择 ----
-    with st.expander("🏙️ 城市选择", expanded=False):
-        if not df.empty:
-            db_cities = set(df["city"].dropna().unique())
-            available = [c for c in CONFIG_CITIES_CN if c in db_cities]
-
-            selected_cities = st.multiselect(
-                "按旅行计划顺序选择城市",
-                options=available,
-                default=available,
-                placeholder="选择城市 …",
-                label_visibility="collapsed",
-            )
-        else:
-            selected_cities = []
-
-    # ---- 时间范围 ----
-    with st.expander("📅 时间范围", expanded=False):
-        if df.empty:
-            time_range = None
-            checkin_range = None
-            checkout_range = None
-        else:
-            time_range = _build_date_slider(
-                df, "scraped_at_dt", "抓取时间", "MM-DD HH:mm",
-            )
-            checkin_range = _build_date_slider(
-                df, "checkin_dt", "🏨 入住日期", "YYYY-MM-DD",
-            )
-            checkout_range = _build_date_slider(
-                df, "checkout_dt", "🏨 退房日期", "YYYY-MM-DD",
-            )
-
-    # ---- 价格筛选 ----
-    with st.expander("💰 价格筛选", expanded=False):
-        if not df.empty:
-            valid_prices = df["price_num"].dropna()
-            if not valid_prices.empty:
-                p_min = max(int(valid_prices.min()), 0)
-                p_max = int(valid_prices.max()) + 100
-                max_price = st.slider(
-                    "最高价格 (CNY / 晚)",
-                    min_value=p_min,
-                    max_value=p_max,
-                    value=p_max,
-                    step=50,
-                    format="¥%d",
-                )
-            else:
-                max_price = 99999
-        else:
-            max_price = 99999
-
-    # ---- 数据摘要 ----
-    st.divider()
-    if not df.empty:
-        valid_ci = df["checkin_dt"].dropna()
-        valid_co = df["checkout_dt"].dropna()
-        if not valid_ci.empty:
-            st.caption(
-                f"📅 入住: {valid_ci.min().strftime('%Y-%m-%d')} → "
-                f"{valid_ci.max().strftime('%Y-%m-%d')}"
-            )
-        if not valid_co.empty:
-            st.caption(
-                f"📅 退房: {valid_co.min().strftime('%Y-%m-%d')} → "
-                f"{valid_co.max().strftime('%Y-%m-%d')}"
-            )
-    latest_scrape = df["scraped_at_dt"].max() if not df.empty else None
-    if pd.notna(latest_scrape):
-        st.caption(f"🕐 最新抓取: {latest_scrape.strftime('%m-%d %H:%M')}")
-    st.caption(f"💾 数据库: `{Path(DB_PATH).name}`")
-    st.caption(f"📊 总记录: {len(df):,}" if not df.empty else "📊 总记录: 0")
-    st.caption(f"🌍 旅行城市: {len(CONFIG_CITIES)} 个")
-
-# ==================== 数据过滤 ====================
-
-if df.empty:
-    if not Path(DB_PATH).exists():
-        st.info("🏨 系统正在等待首次数据抓取，请稍后刷新查看最新房源。")
+    if adults_mode == 1:
+        track_filter = st.radio(
+            "🛏️ 1人房型赛道",
+            options=["all", "private_room", "hostel_dorm"],
+            format_func=lambda x: {
+                "all": "全部（青旅与独立房同台比价）",
+                "private_room": "仅看独立房间（含划算双人房）",
+                "hostel_dorm": "仅看青旅床位",
+            }[x],
+        )
     else:
-        st.info("🏨 当前行程的 6 个城市暂无抓取数据，请先运行爬虫更新数据。")
-    st.stop()
+        track_filter = "private_room"
 
-mask = pd.Series(True, index=df.index)
+    max_nightly_slider = st.slider(
+        "💰 单晚含税上限 (CNY / 晚)",
+        min_value=200,
+        max_value=CFG.max_nightly_price_cny,
+        value=CFG.max_nightly_price_cny,
+        step=50,
+        format="¥%d",
+    )
 
-if selected_cities:
-    mask &= df["city"].isin(selected_cities)
+    only_elevator = st.checkbox("🛗 仅看明确有电梯房源", value=False)
+    show_blacklisted = st.checkbox("🗑️ 显示已淘汰(❌)的房源", value=False)
+    keyword_q = st.text_input("🔍 关键词搜索（名称/街区/亮点）", "")
 
-if time_range is not None:
-    mask &= (df["scraped_at_dt"] >= time_range[0]) & (df["scraped_at_dt"] <= time_range[1])
+    with st.expander("🏙️ 行程城市筛选", expanded=False):
+        selected_city_keys = st.multiselect(
+            "选择城市",
+            options=city_keys,
+            default=city_keys,
+            format_func=lambda k: city_cn_map.get(k, k),
+            label_visibility="collapsed",
+        )
 
-if checkin_range is not None:
-    mask &= (df["checkin_dt"] >= checkin_range[0]) & (df["checkin_dt"] <= checkin_range[1])
+    st.divider()
+    st.caption(f"📅 行程周期: `2027-07-20` → `2027-08-06` (17晚)")
+    st.caption(f"🛡️ 硬红线已启用: 空调 · 免费取消 · 禁私人公寓 · ≥30评")
+    if BRIEF_PATH.exists():
+        st.download_button(
+            "📥 下载最新《选房推荐简报.md》",
+            data=BRIEF_PATH.read_text(encoding="utf-8").encode("utf-8"),
+            file_name="hotel_selection_brief.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
 
-if checkout_range is not None:
-    mask &= (df["checkout_dt"] >= checkout_range[0]) & (df["checkout_dt"] <= checkout_range[1])
+# ==================== 主界面 Tab ====================
 
-price_mask = df["price_num"].isna() | (df["price_num"] <= max_price)
-mask &= price_mask
-
-# ---- 全局搜索：在酒店名称、地址、描述等所有文本列中匹配关键词 ----
-if search_query:
-    mask &= df.astype(str).apply(
-        lambda x: x.str.contains(search_query, case=False, na=False)
-    ).any(axis=1)
-
-filtered = df[mask].copy()
-
-# ==================== 主界面 Tab 切换 ====================
-
-tab_hotel, tab_flight = st.tabs(["🏨 酒店分析", "✈️ 机票监控"])
-
-# ==================== Tab 1: 酒店分析 ====================
+tab_hotel, tab_flight = st.tabs(["🏨 6城选房决策台", "✈️ 机票监控"])
 
 with tab_hotel:
+    # 过滤当前人数视角快照
+    mode_records = [
+        r for r in all_snapshots
+        if int(r.get("adults") or 2) == adults_mode
+        and r.get("city") in selected_city_keys
+        and (r.get("nightly_price_cny") or 0) <= max_nightly_slider
+    ]
+    if track_filter != "all":
+        mode_records = [r for r in mode_records if r.get("accommodation_track") == track_filter]
+    if only_elevator:
+        mode_records = [r for r in mode_records if r.get("has_elevator") == 1]
+    if not show_blacklisted:
+        mode_records = [r for r in mode_records if r.get("pref_status") != "blacklist"]
+    if keyword_q:
+        q_low = keyword_q.lower()
+        mode_records = [
+            r for r in mode_records
+            if q_low in f"{r.get('hotel_name','')} {r.get('district_name','')} {r.get('ai_pros','')} {r.get('room_type','')}".lower()
+        ]
 
-    # ---- 汇总指标（st.container 区块） ----
-    with st.container(border=True):
-        st.caption("📊 核心指标概览")
-        c1, c2, c3, c4, c5 = st.columns(5)
+    for r in mode_records:
+        r["_comp_score"] = _composite_score(r)
 
-        hotel_count = len(filtered)
-        avg_price = filtered["price_num"].dropna().mean()
-        avg_score = filtered["score_num"].dropna().mean()
-        avg_ai = filtered["ai_score_num"].dropna().mean()
-        n_cities = filtered["city"].nunique()
+    if not mode_records:
+        with st.container(border=True):
+            st.info(
+                "当前筛选条件下暂无新口径（V7）入围房源。旧库历史数据已安全隔离保留；"
+                "请运行 `python booking_scraper.py` + `python ai_evaluator.py` 获取最新精选数据。"
+            )
+    else:
+        # 按城市分组
+        by_city: dict[str, list[dict]] = {}
+        for r in mode_records:
+            by_city.setdefault(r["city"], []).append(r)
+        for c_k in by_city:
+            by_city[c_k].sort(key=_rank_key, reverse=True)
 
-        c1.metric("🏠 酒店数量", f"{hotel_count:,}")
-        c2.metric("🌆 覆盖城市", str(n_cities))
-        c3.metric("💰 均价 (CNY)", _fmt_price(avg_price))
-        c4.metric("⭐ 平均综合评分", _fmt_score(avg_score))
-        c5.metric("🤖 平均 AI 评分", _fmt_score(avg_ai))
+        # ---- 区块 1: 全程 6 城 17 晚预算试算概览 ----
+        covered_cities = 0
+        covered_nights = 0
+        est_total_cny = 0.0
+        shortlist_cnt = 0
+        drop_cnt = 0
 
-    # ---- 散点图：价格 vs AI 评分 ----
-    with st.container(border=True):
-        st.caption("📈 价格 vs AI 综合评分 散点图")
+        for r in mode_records:
+            if r.get("pref_status") == "shortlist":
+                shortlist_cnt += 1
+            if (r.get("price_delta_vs_prev") or 0) <= -20:
+                drop_cnt += 1
 
-        scatter_df = filtered.dropna(subset=["price_num", "ai_score_num"]).copy()
-
-        if scatter_df.empty:
-            st.info("当前筛选条件下没有同时包含价格和 AI 评分的记录，无法绘制散点图。")
-        else:
-            # 构建 hover 信息
-            scatter_df["hover_label"] = (
-                scatter_df["hotel_name"].str[:40]
-                + "<br>城市: " + scatter_df["city"]
-                + "<br>入住: " + scatter_df["checkin"].fillna("N/A")
-                + "<br>退房: " + scatter_df["checkout"].fillna("N/A")
-                + "<br>价格: "
-                + scatter_df["price_num"].apply(lambda x: f"¥{x:,.0f}")
-                + "<br>AI 评分: "
-                + scatter_df["ai_score_num"].apply(
-                    lambda x: f"{x:.0f}" if pd.notna(x) else "N/A"
-                )
+        for task in CFG.CITY_TASKS:
+            c_list = by_city.get(task["city"], [])
+            if not c_list:
+                continue
+            top_pick = c_list[0]
+            n_nights = int(top_pick.get("stay_nights") or 1)
+            covered_cities += 1
+            covered_nights += n_nights
+            est_total_cny += float(
+                top_pick.get("final_total_cny") or (top_pick.get("nightly_price_cny", 0) * n_nights)
             )
 
-            # 气泡大小：用综合评分或位置评分
-            if (
-                "score_num" in scatter_df.columns
-                and scatter_df["score_num"].notna().any()
-            ):
-                scatter_df["score_num"] = scatter_df["score_num"].fillna(0)
-                size_col = "score_num"
-            elif (
-                "location_score_num" in scatter_df.columns
-                and scatter_df["location_score_num"].notna().any()
-            ):
-                scatter_df["location_score_num"] = scatter_df["location_score_num"].fillna(0)
-                size_col = "location_score_num"
-            else:
-                size_col = None
+        avg_nightly = est_total_cny / covered_nights if covered_nights else 0.0
+        pp_nightly = avg_nightly / adults_mode if covered_nights else 0.0
+        saved_vs_cap = (CFG.max_nightly_price_cny - avg_nightly) if covered_nights else 0.0
 
+        with st.container(border=True):
+            mode_banner = "👤 1人独行视角" if adults_mode == 1 else "👥 2人结伴视角"
+            st.caption(f"💰 全程首选组合预算试算（{mode_banner} · 优先按 ⭐备选 汇总，未选城市取推荐第 1 名）")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("🌍 已覆盖城市 / 晚数", f"{covered_cities} 城 / {covered_nights} 晚")
+            m2.metric("💴 预估含税总花费", _fmt_cny(est_total_cny))
+            m3.metric(
+                "🏨 平均每晚含税价",
+                f"{_fmt_cny(avg_nightly)}/晚",
+                delta=f"低于上限 ¥{saved_vs_cap:,.0f}/晚" if saved_vs_cap > 0 else None,
+            )
+            m4.metric("👤 人均每晚花费", f"{_fmt_cny(pp_nightly)}/人/晚")
+            m5.metric("⭐ 已锁备选 / 📉 降价", f"{shortlist_cnt} 家 / {drop_cnt} 条降价")
+
+        # ---- 区块 2: 按行程顺序逐城展示 Top 3 横向 PK 决策卡 ----
+        for step_i, task in enumerate(CFG.CITY_TASKS, 1):
+            city_key = task["city"]
+            if city_key not in by_city:
+                continue
+            c_candidates = by_city[city_key]
+            city_cn = city_cn_map.get(city_key, city_key)
+            profile = CFG.CITY_PROFILES.get(city_key, {})
+
+            # 1人模式若选全部赛道，确保 Top 3 同时涵盖最优独立房与最优青旅以便对比
+            if adults_mode == 1 and track_filter == "all" and len(c_candidates) > 3:
+                privs = [x for x in c_candidates if x.get("accommodation_track") != "hostel_dorm"]
+                dorms = [x for x in c_candidates if x.get("accommodation_track") == "hostel_dorm"]
+                if privs and dorms:
+                    top3 = [privs[0], dorms[0]]
+                    for x in c_candidates:
+                        if x not in top3 and len(top3) < 3:
+                            top3.append(x)
+                    top3.sort(key=_rank_key, reverse=True)
+                else:
+                    top3 = c_candidates[:3]
+            else:
+                top3 = c_candidates[:3]
+
+            rest_candidates = [x for x in c_candidates if x not in top3]
+
+            with st.container(border=True):
+                head_l, head_r = st.columns([3, 2])
+                with head_l:
+                    st.subheader(
+                        f"{step_i}. {city_cn}  `{task['checkin']} → {task['checkout']}` "
+                        f"({c_candidates[0].get('stay_nights', '')}晚)"
+                    )
+                with head_r:
+                    st.caption(
+                        f"📍 测距基准：**{profile.get('anchor_name', '')}** ｜ "
+                        f"入围候选：**{len(c_candidates)} 家** ｜ "
+                        f"当前首选：**{top3[0]['hotel_name'][:22]} ({_fmt_cny(top3[0]['nightly_price_cny'])}/晚)**"
+                    )
+
+                cols = st.columns(3)
+                for c_idx, rec in enumerate(top3):
+                    with cols[c_idx]:
+                        with st.container(border=True):
+                            pref = rec.get("pref_status", "neutral")
+                            star_prefix = "⭐【已入备选】" if pref == "shortlist" else (
+                                "🗑️【已淘汰】" if pref == "blacklist" else f"TOP {c_idx + 1}"
+                            )
+                            tag_txt = rec.get("ai_tag") or "⭐ 高性价比"
+                            st.markdown(f"**{star_prefix}** · `{tag_txt}`")
+                            st.markdown(f"#### {rec['hotel_name']}")
+                            st.caption(f"🛏️ 房型：{rec.get('room_type', 'Standard Room')}")
+
+                            k1, k2 = st.columns(2)
+                            delta_val = rec.get("price_delta_vs_prev") or 0.0
+                            delta_str = (
+                                f"{delta_val:+.0f} vs 上次"
+                                if rec.get("prev_nightly_cny") is not None and abs(delta_val) >= 1
+                                else None
+                            )
+                            k1.metric(
+                                "含税单晚价",
+                                f"¥{rec['nightly_price_cny']:,.0f}/晚",
+                                delta=delta_str,
+                                delta_color="inverse",
+                            )
+                            k2.metric(
+                                "推荐分 / 口碑",
+                                f"{rec['_comp_score']:.1f} / 10",
+                                delta=f"Booking {rec['review_score']} ({rec.get('review_count') or '?'}评)",
+                                delta_color="off",
+                            )
+
+                            nights_n = rec.get("stay_nights") or 1
+                            tot_cny = rec.get("final_total_cny") or (rec["nightly_price_cny"] * nights_n)
+                            pp_cny = rec.get("per_person_nightly_cny") or (rec["nightly_price_cny"] / adults_mode)
+                            st.caption(
+                                f"💳 {nights_n}晚含税落地共 **¥{tot_cny:,.0f}** "
+                                f"（含税费 ¥{rec.get('taxes_cny') or 0:,.0f} ｜ 人均 **¥{pp_cny:,.0f}/晚**）"
+                            )
+
+                            # 位置与设施徽章
+                            pills: list[str] = []
+                            if rec.get("distance_to_anchor_km") is not None:
+                                pills.append(
+                                    f'<span class="badge-pill">📍 距车站/锚点 {rec["distance_to_anchor_km"]:.2f}km</span>'
+                                )
+                            elif rec.get("district_name") and rec.get("district_name") != "N/A":
+                                pills.append(f'<span class="badge-pill">📍 {rec["district_name"]}</span>')
+
+                            if rec.get("zone_tag") == "recommended":
+                                pills.append('<span class="badge-pill badge-good">🛡️ 安全推荐街区</span>')
+                            elif rec.get("zone_tag") == "avoid_warning":
+                                pills.append('<span class="badge-pill badge-warn">⚠️ 街区需留意</span>')
+
+                            if rec.get("accommodation_track") == "hostel_dorm":
+                                pills.append('<span class="badge-pill">🎒 青旅床位</span>')
+                            elif rec.get("private_bathroom") == 1:
+                                pills.append('<span class="badge-pill badge-good">🚿 独立卫浴</span>')
+                            else:
+                                pills.append('<span class="badge-pill badge-warn">🚪 公共卫浴</span>')
+
+                            if rec.get("has_elevator") == 1:
+                                pills.append('<span class="badge-pill badge-good">🛗 有电梯</span>')
+                            elif rec.get("has_elevator") == 0:
+                                pills.append('<span class="badge-pill badge-warn">⚠️ 无电梯</span>')
+
+                            if rec.get("has_luggage_storage") == 1:
+                                pills.append('<span class="badge-pill">🧳 可存行李</span>')
+                            if rec.get("near_subway") == 1:
+                                pills.append('<span class="badge-pill">🚇 近地铁</span>')
+                            if rec.get("breakfast_included") == 1:
+                                pills.append('<span class="badge-pill badge-good">🥐 含早餐</span>')
+
+                            st.markdown("".join(pills), unsafe_allow_html=True)
+                            st.markdown(f"👍 **亮点**：{rec.get('ai_pros') or '位置便利，性价比突出'}")
+                            st.markdown(f"⚠️ **排雷**：{rec.get('ai_cons') or '未检出明显硬伤'}")
+
+                            b1, b2, b3 = st.columns(3)
+                            with b1:
+                                if rec.get("detail_link") and rec["detail_link"] != "N/A":
+                                    st.link_button("🔗 预订页", rec["detail_link"], use_container_width=True)
+                            with b2:
+                                is_short = pref == "shortlist"
+                                btn_lbl = "🌟 取消备选" if is_short else "⭐ 备选"
+                                if st.button(
+                                    btn_lbl,
+                                    key=f"short_{adults_mode}_{city_key}_{rec['id']}",
+                                    use_container_width=True,
+                                ):
+                                    target_st = "neutral" if is_short else "shortlist"
+                                    _update_pref_and_notify(
+                                        city_key,
+                                        rec["hotel_name"],
+                                        target_st,
+                                        f"已更新备选状态：{rec['hotel_name']}",
+                                    )
+                            with b3:
+                                is_black = pref == "blacklist"
+                                blk_lbl = "↩️ 恢复" if is_black else "❌ 淘汰"
+                                if st.button(
+                                    blk_lbl,
+                                    key=f"blk_{adults_mode}_{city_key}_{rec['id']}",
+                                    use_container_width=True,
+                                ):
+                                    target_st = "neutral" if is_black else "blacklist"
+                                    _update_pref_and_notify(
+                                        city_key,
+                                        rec["hotel_name"],
+                                        target_st,
+                                        f"已更新淘汰状态：{rec['hotel_name']}",
+                                    )
+
+                if rest_candidates:
+                    with st.expander(f"➕ 查看 {city_cn} 其余 {len(rest_candidates)} 家入围候选", expanded=False):
+                        rest_rows = []
+                        for rc in rest_candidates:
+                            rest_rows.append({
+                                "状态": "⭐备选" if rc.get("pref_status") == "shortlist" else "",
+                                "酒店名称": rc["hotel_name"],
+                                "标签": rc.get("ai_tag") or "",
+                                "含税单晚(¥)": rc.get("nightly_price_cny"),
+                                "整段含税(¥)": rc.get("final_total_cny"),
+                                "推荐分": rc["_comp_score"],
+                                "Booking分": rc.get("review_score"),
+                                "评论数": rc.get("review_count"),
+                                "距锚点(km)": rc.get("distance_to_anchor_km"),
+                                "电梯": "有" if rc.get("has_elevator") == 1 else ("无" if rc.get("has_elevator") == 0 else "未知"),
+                                "房型": rc.get("room_type"),
+                                "亮点": rc.get("ai_pros"),
+                                "排雷": rc.get("ai_cons"),
+                                "预订链接": rc.get("detail_link"),
+                            })
+                        st.dataframe(
+                            pd.DataFrame(rest_rows),
+                            use_container_width=True,
+                            hide_index=True,
+                            column_config={
+                                "预订链接": st.column_config.LinkColumn(display_text="打开详情"),
+                                "含税单晚(¥)": st.column_config.NumberColumn(format="¥%.0f"),
+                                "整段含税(¥)": st.column_config.NumberColumn(format="¥%.0f"),
+                                "推荐分": st.column_config.NumberColumn(format="%.1f"),
+                            },
+                        )
+
+        # ---- 区块 3: 折叠进阶分析（散点图 + 历史走势 + 全量导出） ----
+        with st.expander("📈 价格 vs 综合推荐度 性价比分布图（越靠左上角越划算）", expanded=False):
+            plot_df = pd.DataFrame(mode_records)
+            plot_df["city_cn"] = plot_df["city"].map(city_cn_map).fillna(plot_df["city"])
+            plot_df["bubble_size"] = plot_df["review_count"].fillna(50).apply(
+                lambda c: max(6.0, math.log10(max(10, float(c))) * 6.0)
+            )
             fig = px.scatter(
-                scatter_df,
-                x="price_num",
-                y="ai_score_num",
-                color="city",
-                size=size_col,
-                size_max=15,
-                color_discrete_sequence=px.colors.qualitative.G10,
+                plot_df,
+                x="nightly_price_cny",
+                y="_comp_score",
+                color="city_cn",
+                size="bubble_size",
+                symbol="accommodation_track",
                 hover_name="hotel_name",
                 hover_data={
-                    "hover_label": True,
-                    "price_num": False,
-                    "ai_score_num": False,
-                    "city": False,
+                    "nightly_price_cny": ":,.0f",
+                    "_comp_score": ":.1f",
+                    "review_score": True,
+                    "review_count": True,
+                    "distance_to_anchor_km": True,
+                    "ai_tag": True,
+                    "bubble_size": False,
                 },
-                custom_data=["detail_link", "hotel_name"],
                 labels={
-                    "price_num": "价格 (CNY / 晚)",
-                    "ai_score_num": "AI 综合评分",
-                    "city": "城市",
+                    "nightly_price_cny": "含税单晚价 (CNY / 晚)",
+                    "_comp_score": "综合推荐分 (1-10)",
+                    "city_cn": "城市",
+                    "accommodation_track": "赛道",
                 },
-                height=550,
+                height=460,
             )
-
-            fig.update_traces(
-                hovertemplate=(
-                    "%{customdata[2]}"
-                    "<extra></extra>"
-                ),
-            )
-
             fig.update_layout(
-                xaxis=dict(tickprefix="¥", tickformat=",d", title="价格 (CNY / 晚)"),
-                yaxis=dict(
-                    range=[
-                        max(0, scatter_df["ai_score_num"].min() - 0.5),
-                        min(10.5, scatter_df["ai_score_num"].max() + 0.5),
-                    ],
-                    title="AI 综合评分 (1-10)",
-                ),
-                legend=dict(
-                    orientation="h",
-                    yanchor="bottom",
-                    y=1.02,
-                    title=None,
-                ),
-                margin=dict(l=40, r=20, t=40, b=40),
+                xaxis=dict(tickprefix="¥", tickformat=",d"),
+                yaxis=dict(range=[5.5, 10.2]),
+                margin=dict(l=30, r=20, t=30, b=30),
             )
+            st.plotly_chart(fig, use_container_width=True)
 
-            selected_event = st.plotly_chart(
-                fig,
+        with st.expander("📉 单家酒店历史价格走势追踪", expanded=False):
+            h_options = [(r["city"], r["hotel_name"]) for r in mode_records]
+            sel_pair = st.selectbox(
+                "选择要查看历史价格波动的酒店",
+                options=h_options,
+                format_func=lambda p: f"[{city_cn_map.get(p[0], p[0])}] {p[1]}",
+            )
+            if sel_pair:
+                hist_df = _load_hotel_history(DB_PATH, sel_pair[0], adults_mode, sel_pair[1])
+                if len(hist_df) <= 1:
+                    st.caption("该酒店目前仅有 1 次新口径抓取快照，后续定时任务运行后将自动绘制涨跌曲线。")
+                else:
+                    fig_h = px.line(
+                        hist_df,
+                        x="scraped_at",
+                        y="nightly_price_cny",
+                        markers=True,
+                        labels={"scraped_at": "抓取时间", "nightly_price_cny": "含税单晚价 (CNY)"},
+                        height=320,
+                    )
+                    st.plotly_chart(fig_h, use_container_width=True)
+
+        with st.expander("📋 全部入围酒店对比表 & CSV 导出", expanded=False):
+            exp_df = pd.DataFrame(mode_records)
+            exp_df["city_cn"] = exp_df["city"].map(city_cn_map).fillna(exp_df["city"])
+            cols_map = {
+                "city_cn": "城市",
+                "hotel_name": "酒店名称",
+                "ai_tag": "推荐标签",
+                "_comp_score": "综合推荐分",
+                "nightly_price_cny": "含税单晚(¥)",
+                "per_person_nightly_cny": "人均每晚(¥)",
+                "final_total_cny": "整段含税(¥)",
+                "review_score": "Booking评分",
+                "review_count": "评论数",
+                "distance_to_anchor_km": "距锚点(km)",
+                "district_name": "街区",
+                "room_type": "房型",
+                "ai_pros": "核心亮点",
+                "ai_cons": "排雷提醒",
+                "detail_link": "详情链接",
+                "scraped_at": "更新时间",
+            }
+            avail = [c for c in cols_map if c in exp_df.columns]
+            show_table = exp_df[avail].rename(columns=cols_map)
+            st.dataframe(
+                show_table,
                 use_container_width=True,
-                on_select="rerun",
-                selection_mode="points",
+                hide_index=True,
+                column_config={
+                    "详情链接": st.column_config.LinkColumn(display_text="预订"),
+                    "综合推荐分": st.column_config.NumberColumn(format="%.1f"),
+                    "含税单晚(¥)": st.column_config.NumberColumn(format="¥%.0f"),
+                    "人均每晚(¥)": st.column_config.NumberColumn(format="¥%.0f"),
+                    "整段含税(¥)": st.column_config.NumberColumn(format="¥%.0f"),
+                },
+            )
+            st.download_button(
+                "📥 导出当前筛选列表为 CSV",
+                data=show_table.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"hotel_shortlist_{adults_mode}p_{datetime.now():%Y%m%d}.csv",
+                mime="text/csv",
             )
 
-            # ---- 点击数据点 → 展示对应酒店详情链接 ----
-            selected_points = (
-                selected_event.selection.points
-                if selected_event and selected_event.selection
-                else []
-            )
-            if selected_points:
-                pt = selected_points[0]
-                customdata = (
-                    pt.get("customdata")
-                    if isinstance(pt, dict)
-                    else getattr(pt, "customdata", None) or []
-                )
-                link = customdata[0] if len(customdata) > 0 else None
-                name = customdata[1] if len(customdata) > 1 else "所选酒店"
-                if link:
-                    st.markdown("---")
-                    st.success(f"📍 已选酒店：**{name}**")
-                    st.link_button("🔗 打开酒店详情页", link, type="primary")
-            else:
-                st.caption("💡 点击散点图上的数据点，可在下方查看对应酒店的详情链接。")
-
-    # ---- 酒店数据明细（折叠面板） ----
-    with st.expander("📋 酒店数据明细", expanded=False):
-        display_cols = {
-            "hotel_name": "酒店名称",
-            "city": "城市",
-            "price_cny": "价格 (CNY)",
-            "review_score": "综合评分",
-            "ai_score": "AI 评分",
-            "location_score": "位置评分",
-            "distance_to_centre": "距市中心",
-            "room_type": "房型",
-            "location_desc": "位置描述",
-            "detail_link": "详情链接",
-            "checkin": "入住",
-            "checkout": "退房",
-            "scraped_at": "抓取时间",
-        }
-
-        available_cols = [c for c in display_cols if c in filtered.columns]
-        table_df = filtered[available_cols].rename(
-            columns={c: display_cols[c] for c in available_cols}
-        )
-
-        st.dataframe(
-            table_df,
-            use_container_width=True,
-            hide_index=True,
-            height=400,
-            column_config={
-                "详情链接": st.column_config.LinkColumn(width="small"),
-                "酒店名称": st.column_config.TextColumn(width="medium"),
-                "价格 (CNY)": st.column_config.TextColumn(width="small"),
-                "综合评分": st.column_config.NumberColumn(width="small", format="%.1f"),
-                "AI 评分": st.column_config.NumberColumn(width="small", format="%.1f"),
-                "位置评分": st.column_config.NumberColumn(width="small", format="%.1f"),
-                "距市中心": st.column_config.TextColumn(width="small"),
-                "房型": st.column_config.TextColumn(width="medium"),
-                "位置描述": st.column_config.TextColumn(width="medium"),
-                "入住": st.column_config.DateColumn(width="small"),
-                "退房": st.column_config.DateColumn(width="small"),
-                "抓取时间": st.column_config.DatetimeColumn(width="small"),
-                "城市": st.column_config.TextColumn(width="small"),
-            },
-        )
-
-        csv_data = table_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="📥 导出当前筛选结果为 CSV",
-            data=csv_data,
-            file_name=f"hotel_export_{datetime.now():%Y%m%d_%H%M}.csv",
-            mime="text/csv",
-        )
-
-# ==================== Tab 2: 机票监控 ====================
+# ==================== Tab 2: 机票监控（保持原有能力） ====================
 
 with tab_flight:
-
-    # ---- 机票数据加载 ----
     with st.spinner("🔄 正在加载机票数据 …"):
         try:
             flight_records = get_latest_flight_prices(DB_PATH)
@@ -502,129 +582,47 @@ with tab_flight:
             flight_records = []
 
     if not flight_records:
-        st.info("暂无机票数据，请运行 flight_scraper.py 抓取机票价格。")
+        with st.container(border=True):
+            st.info("暂无机票数据，请运行 `flight_scraper.py` 抓取机票价格。")
     else:
         flight_df = pd.DataFrame(flight_records)
-        st.toast(f"✅ 机票数据加载完成，共 {len(flight_df)} 条记录", icon="✅")
-
-        # ---- 机票汇总指标 ----
         with st.container(border=True):
             st.caption("✈️ 机票核心指标")
             fc1, fc2, fc3, fc4, fc5 = st.columns(5)
-
             n_routes = flight_df[["origin", "destination"]].drop_duplicates().shape[0]
-            min_price = (
-                flight_df["price_num"].min()
-                if "price_num" in flight_df.columns
-                else None
-            )
-            max_price = (
-                flight_df["price_num"].max()
-                if "price_num" in flight_df.columns
-                else None
-            )
-            total_flights = get_flight_record_count(DB_PATH)
+            min_p = flight_df["price_num"].min() if "price_num" in flight_df.columns else None
+            max_p = flight_df["price_num"].max() if "price_num" in flight_df.columns else None
+            total_f = get_flight_record_count(DB_PATH)
 
             fc1.metric("✈️ 航线数量", str(n_routes))
-            fc2.metric("💰 最低票价", _fmt_price(min_price))
-            fc3.metric("💸 最高票价", _fmt_price(max_price))
-            fc4.metric("📊 总抓取记录", f"{total_flights:,}")
+            fc2.metric("💰 最低票价", _fmt_cny(min_p))
+            fc3.metric("💸 最高票价", _fmt_cny(max_p))
+            fc4.metric("📊 总抓取记录", f"{total_f:,}")
             fc5.metric("🌐 数据来源", "Google Flights")
 
-        # ---- 各航线最低票价柱状图 ----
         with st.container(border=True):
             st.caption("📊 各航线最低票价对比")
-
-            if (
-                "price_num" in flight_df.columns
-                and "origin" in flight_df.columns
-                and "destination" in flight_df.columns
-            ):
-                # 聚合：每个航线取最低票价（一条航线一根柱子，避免多行分组色块混乱）
+            if {"price_num", "origin", "destination"}.issubset(flight_df.columns):
                 route_min = (
                     flight_df.groupby(["origin", "destination"], as_index=False)
                     .agg(price_num=("price_num", "min"))
+                    .sort_values("price_num", ascending=True)
                 )
-                route_min["route_label"] = (
-                    route_min["origin"] + " → " + route_min["destination"]
-                )
-                # 排序：按最低票价从低到高，图表更易读
-                route_min = route_min.sort_values("price_num", ascending=True)
-
-                # 根据数据最大值/最小值自动计算 Y 轴范围（不固定上限，防止高票价被截断）
-                y_axis_min = min(0, float(route_min["price_num"].min()))
-                y_axis_max = float(route_min["price_num"].max()) * 1.15
-
-                fig_flight = px.bar(
+                route_min["route_label"] = route_min["origin"] + " → " + route_min["destination"]
+                fig_f = px.bar(
                     route_min,
                     x="route_label",
                     y="price_num",
                     color="route_label",
-                    color_discrete_sequence=px.colors.qualitative.Pastel,
-                    labels={
-                        "route_label": "航线",
-                        "price_num": "最低票价 (CNY)",
-                    },
-                    height=400,
                     text_auto=".0f",
+                    height=380,
                 )
-                fig_flight.update_layout(
-                    yaxis=dict(
-                        range=[y_axis_min, y_axis_max],
-                        tickprefix="¥", tickformat=",d", title="最低票价 (CNY)",
-                    ),
-                    xaxis=dict(tickangle=-25, title=None),
+                fig_f.update_layout(
+                    yaxis=dict(tickprefix="¥", tickformat=",d", title="最低票价 (CNY)"),
+                    xaxis=dict(title=None),
                     showlegend=False,
-                    margin=dict(l=40, r=20, t=40, b=60),
                 )
-                fig_flight.update_traces(
-                    width=0.3,
-                    hovertemplate=(
-                        "航线: %{x}<br>"
-                        "最低票价: ¥%{y:,.0f}"
-                        "<extra></extra>"
-                    ),
-                    texttemplate="¥%{text:,.0f}",
-                    textposition="outside",
-                )
-                st.plotly_chart(fig_flight, use_container_width=True)
-            else:
-                st.info("机票数据缺少价格或航线字段，无法绘图。")
+                st.plotly_chart(fig_f, use_container_width=True)
 
-        # ---- 机票明细表格（折叠面板） ----
         with st.expander("📋 机票数据明细", expanded=False):
-            flight_display_cols = {
-                "origin": "出发地",
-                "destination": "目的地",
-                "flight_date": "出发日期",
-                "price_cny": "价格 (CNY)",
-                "airline_info": "航班信息",
-                "booking_link": "预订链接",
-                "cabin_class": "舱位",
-                "adults": "成人",
-                "scraped_at": "抓取时间",
-            }
-            flight_available = [c for c in flight_display_cols if c in flight_df.columns]
-            flight_table = flight_df[flight_available].rename(
-                columns={c: flight_display_cols[c] for c in flight_available}
-            )
-
-            st.dataframe(
-                flight_table,
-                use_container_width=True,
-                hide_index=True,
-                height=400,
-                column_config={
-                    "出发地": st.column_config.TextColumn(width="small"),
-                    "目的地": st.column_config.TextColumn(width="small"),
-                    "出发日期": st.column_config.DateColumn(width="small"),
-                    "价格 (CNY)": st.column_config.NumberColumn(width="small", format="¥%.0f"),
-                    "航班信息": st.column_config.TextColumn(width="medium"),
-                    "预订链接": st.column_config.LinkColumn(
-                        width="medium", display_text="预订"
-                    ),
-                    "舱位": st.column_config.TextColumn(width="small"),
-                    "成人": st.column_config.NumberColumn(width="small", format="%d"),
-                    "抓取时间": st.column_config.DatetimeColumn(width="small"),
-                },
-            )
+            st.dataframe(flight_df, use_container_width=True, hide_index=True)

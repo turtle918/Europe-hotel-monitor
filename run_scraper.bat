@@ -1,4 +1,6 @@
-cd /d D:\hotel-monitor
-rem API Key 从环境变量 DEEPSEEK_API_KEY 读取（请勿在此硬编码密钥）
+@echo off
+cd /d D:\europe-hotel-monitor
+rem 凭证从本地 .env 或系统环境变量读取（GEMINI_API_KEY / PUSHPLUS_TOKEN）
 python booking_scraper.py
 python ai_evaluator.py
+python report_notifier.py

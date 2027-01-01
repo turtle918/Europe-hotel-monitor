@@ -2,7 +2,8 @@ name: Weekly Hotel and Flight Scraper
 
 on:
   schedule:
-    - cron: '0 0 * * 0'
+    # 北京时间每周三、周日早上 09:00 定时运行 (UTC 01:00)
+    - cron: '0 1 * * 0,3'
   workflow_dispatch:
 
 permissions:
@@ -111,6 +112,12 @@ jobs:
         run: |
           python ai_evaluator.py
 
+      - name: Generate selection brief and push via PushPlus
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          python report_notifier.py
+
       - name: Configure Git
         run: |
           git config user.name "GitHub Action"
@@ -118,6 +125,6 @@ jobs:
 
       - name: Commit and push changes
         run: |
-          git add booking_data.db
+          git add booking_data.db hotel_selection_brief.md
           git diff --staged --quiet || git commit -m "chore: update hotel and flight data [skip ci]"
           git push

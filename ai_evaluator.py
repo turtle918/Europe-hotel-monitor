@@ -1,41 +1,32 @@
 """
-AI 酒店位置评估器
-从 config.py 的 CITY_TASKS 读取城市数据，调用 Google Gemini API 评估每个城市
-的便利程度（1-10），结果写入 hotels 表中对应城市的所有酒店行。
+选房性价比与 AI 横向 PK 评估双引擎 (V7)
 
-当 API Key 为占位符时，自动切换到本地启发式评分模式：
-  - 综合 review_score、location_score、distance_to_centre 三个维度
-  - 无需网络 / API 即可产出 1-10 的 AI 评分
-
-V2 更新：
-  - 所有城市评分请求并发发送（asyncio.gather + Semaphore）
-  - Google Gemini 异步客户端（google-generativeai）
-  - 增强错误处理：区分网络错误（可重试）与 API 错误（跳过）
-  - 指数退避重试机制
+彻底解决旧版“按城市统一打 10 分、同城酒店毫无区分度”的问题：
+  1. 第一层（确定性客观性价比引擎）：
+     - 按城市特征动态加权（巴塞/马德里偏向地铁圈 ¥500-750 甜点价；巴黎/阿维尼翁/五渔村/佛罗伦萨加权火车站步行距离与电梯）
+     - 青旅床位 (hostel_dorm) 与独立房间 (private_room) 分赛道评估价格甜点度
+     - 结合贝叶斯评论数修正口碑、精确锚点距离、推荐/避雷街区、电梯/存包/含早及差评风险扣分，产出 1.0-10.0 的 value_score
+     - 自动提炼每家酒店的中文亮点 (ai_pros)、避雷提醒 (ai_cons) 与场景标签 (ai_tag)
+  2. 第二层（Gemini 同城横向 PK 参谋）：
+     - 当环境变量或 .env 配置了有效 GEMINI_API_KEY 时，按 (城市, 入住人数) 将 Top 10 入围候选打包做同城横向对比
+     - 强制拉开分数梯度，输出结合行程动线的大白话推荐理由与排雷建议（密钥通过 HTTP Header 传递，绝不打印或写入日志）
 """
 
 import asyncio
+import json
 import logging
 import os
-import re
 import sqlite3
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Optional
 
-from config import ScraperConfig
+from config import ScraperConfig, load_local_env
+from database import init_db
 
-# Google Gemini 客户端，仅在需要时才导入（避免未安装 google-generativeai 包时脚本崩溃）
-_genai = None
+load_local_env()
 
-
-def _get_genai():
-    """懒加载 google.generativeai 模块"""
-    global _genai
-    if _genai is None:
-        import google.generativeai as _genai
-    return _genai
-
-
-# ==================== 日志 ====================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -43,542 +34,490 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AIEvaluator")
 
-# ==================== Google Gemini 配置 ====================
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")  # 从环境变量读取
-GEMINI_MODEL = "gemini-2.5-pro"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium")
+AI_CONCURRENCY = int(os.getenv("AI_CONCURRENCY", "3"))
 
-# 并发控制：同时发送的最大请求数
-AI_CONCURRENCY = int(os.getenv("AI_CONCURRENCY", "5"))
-
-# ==================== 城市评分画像（匹配 2027 年 6 城 17 晚行程） ====================
-CITY_EVAL_PROFILES: dict[str, str] = {
-    "Paris Chatelet": (
-        "行程2晚，以旅舍/经济型住宿为主。"
-        "重点评估：前往埃菲尔铁塔、卢浮宫、奥赛博物馆的步行或地铁效率，"
-        "以及往返 TGV 高铁站的换乘便利度与周边餐饮补给。"
-    ),
-    "Avignon City Centre": (
-        "行程3晚，以旅舍/经济型住宿为主。"
-        "重点评估：高铁站（Avignon TGV / Avignon Centre）到达与换乘便利度、"
-        "古城内步行游览可达性，以及参加索村（Sault）薰衣草小巴团的集合便利度。"
-    ),
-    "La Spezia": (
-        "五渔村区域，行程3晚，以旅舍/经济型住宿为主。"
-        "重点评估：步行至拉斯佩齐亚中央火车站（La Spezia Centrale）的距离、"
-        "乘区域火车往返五渔村各村落与徒步路线起点的换乘便利度，及周边餐饮补给。"
-    ),
-    "Florence Santa Maria Novella": (
-        "行程3晚，以旅舍/经济型住宿为主。"
-        "重点评估：距离佛罗伦萨新圣母玛利亚火车站（SMN）的拖行李步行距离、"
-        "火车到达换乘效率，以及步行游览老城区核心景点与餐厅的便利度。"
-    ),
-    "Barcelona City Centre": (
-        "行程3晚，以旅舍/经济型住宿为主。"
-        "重点评估：地铁或步行前往圣家堂、博盖利亚市场和海滩的综合交通效率，"
-        "以及市区观光步行可达性与周边餐饮/安全便利度。"
-    ),
-    "Madrid City Centre": (
-        "行程3晚，以旅舍/经济型住宿为主。"
-        "重点评估：地铁或步行前往伯纳乌球场、市区集市的交通效率，"
-        "以及往返马德里巴拉哈斯机场的换乘便利度和周边餐饮补给。"
-    ),
-}
-
-# ==================== 提示词 ====================
-SYSTEM_PROMPT = (
-    "你是一个欧洲自由行与公共交通规划专家。用户会提供住宿区域名称、行程备注及该城市的出行重点。"
-    "本行程以旅舍和经济型住宿为主（2027年7-8月旺季，共6城17晚），请综合评价该区域在以下方面的便利程度："
-    "1) 交通换乘（高铁 TGV / 区域火车 / 地铁 / 机场接驳）；"
-    "2) 徒步与步行可达性（拖行李步行至车站、古城/村落/海滩动线）；"
-    "3) 观光景点、集市、参团集合点及餐饮补给的综合方便程度。"
-    "请直接输出一个1到10的整数数字，不要输出其他任何文字。"
-)
-
-# 占位符 API Key 特征（用于检测用户是否已配置真实 Key）
-_PLACEHOLDER_PATTERNS = [
+_PLACEHOLDER_PATTERNS = (
     "your-api-key",
     "your_api_key",
     "your-gemini-key",
-    "your_gemini_key",
     "placeholder",
-    "替换为你的",
-]
-
-# 网络错误关键词（可重试的错误类型）
-_RETRYABLE_ERRORS = (
-    "ConnectionError",
-    "Connection reset",
-    "ConnectionResetError",
-    "Timeout",
-    "timeout",
-    "DeadlineExceeded",
-    "Too Many Requests",
-    "ResourceExhausted",
-    "RateLimit",
-    "ServiceUnavailable",
-    "InternalServerError",
-    "GoogleAPIError",
-    "APIConnectionError",
-    "APITimeoutError",
-    "429",
-    "500",
-    "503",
+    "替换为",
 )
 
 
-def get_db_path(db_file: str = "booking_data.db") -> str:
-    """返回数据库的绝对路径"""
-    return str(Path(__file__).parent / db_file)
+def _has_valid_gemini_key() -> bool:
+    """支持新版 Google AI Studio Authorization Key 与传统 AIza Key"""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if len(key) < 20:
+        return False
+    low = key.lower()
+    return not any(p in low for p in _PLACEHOLDER_PATTERNS)
 
 
-def ensure_ai_score_column(db_path: str):
-    """如果 ai_score 列不存在则添加"""
-    conn = sqlite3.connect(db_path)
-    try:
-        cursor = conn.execute("PRAGMA table_info(hotels)")
-        columns = {row[1] for row in cursor.fetchall()}
-        if "ai_score" not in columns:
-            conn.execute("ALTER TABLE hotels ADD COLUMN ai_score TEXT")
-            conn.commit()
-            logger.info("⚡ 数据库迁移：新增 hotels.ai_score 列")
-    finally:
-        conn.close()
+def _clamp(val: float, lo: float = 1.0, hi: float = 10.0) -> float:
+    return max(lo, min(hi, val))
 
 
-def get_unique_cities_from_tasks() -> list[dict]:
-    """从 config.py 的 CITY_TASKS 中提取去重后的城市列表"""
-    config = ScraperConfig()
-    tasks = config.CITY_TASKS
-
-    seen = set()
-    cities = []
-    for task in tasks:
-        city_name = task.get("city", "")
-        if city_name and city_name not in seen:
-            seen.add(city_name)
-            cities.append({
-                "city": city_name,
-                "notes": task.get("notes", ""),
-            })
-    return cities
-
-
-def _is_placeholder_api_key(key: str) -> bool:
-    """检测 API Key 是否为占位符（未配置真实 Key）"""
-    if not key or key.strip() == "":
-        return True
-    key_lower = key.lower()
-    for pat in _PLACEHOLDER_PATTERNS:
-        if pat.lower() in key_lower:
-            return True
-    # Gemini API Key 均以 "AIza" 开头，其余格式视为占位符/无效 Key
-    if not key_lower.startswith("aiza"):
-        return True
-    return False
-
-
-# ==================== 错误分类 ====================
-
-def _is_retryable_error(error: Exception) -> bool:
-    """判断异常是否为可重试的网络错误（而非 API 参数/认证错误）"""
-    error_str = str(error)
-    # 检查错误消息中是否包含可重试关键词
-    for keyword in _RETRYABLE_ERRORS:
-        if keyword in error_str:
-            return True
-    # 检查异常类型名称
-    error_type = type(error).__name__
-    for keyword in _RETRYABLE_ERRORS:
-        if keyword in error_type:
-            return True
-    return False
-
-
-# ==================== 本地启发式评分（API Key 不可用时的后备方案） ====================
-
-def _parse_float(val) -> float | None:
-    """安全解析浮点数"""
-    if val is None:
-        return None
+def _safe_float(val, default: Optional[float] = None) -> Optional[float]:
+    if val is None or val == "N/A" or val == "":
+        return default
     try:
         return float(str(val).replace(",", "").replace("¥", "").strip())
     except (ValueError, TypeError):
-        return None
+        return default
 
 
-def _parse_distance_miles(dist_str) -> float | None:
-    """从 distance_to_centre 字符串中提取英里数
+# ==================== 第一层：确定性客观性价比公式 ====================
 
-    示例：
-      "1.1 miles from downtown" → 1.1
-      "0.5 km from centre" → 0.31  (转换为英里)
-      "500 m from centre" → 0.31
-    """
-    if not dist_str or dist_str == "N/A":
-        return None
-    s = str(dist_str).lower().strip()
-    # miles
-    m = re.search(r'([\d.]+)\s*miles?', s)
-    if m:
-        return float(m.group(1))
-    # km
-    m = re.search(r'([\d.]+)\s*km', s)
-    if m:
-        return float(m.group(1)) * 0.621371
-    # meters
-    m = re.search(r'([\d,.]+)\s*m\b', s)
-    if m:
-        return float(m.group(1).replace(",", "")) * 0.000621371
-    # bare number (assume miles if < 50)
-    m = re.search(r'([\d.]+)', s)
-    if m:
-        val = float(m.group(1))
-        if val < 50:
-            return val
-    return None
+def compute_objective_evaluation(row: dict, cfg: ScraperConfig) -> dict:
+    """计算单家酒店的客观性价比分 (value_score) 并生成规则提炼的亮点/避雷/标签"""
+    city = row.get("city", "")
+    adults = int(row.get("adults") or 2)
+    track = row.get("accommodation_track") or "private_room"
+    profile = cfg.CITY_PROFILES.get(city, {})
+    transit_mode = profile.get("transit_mode", "metro_sweet_spot")
 
+    nightly = _safe_float(row.get("nightly_price_cny")) or _safe_float(row.get("price_cny"), 850.0)
+    rev_score = _safe_float(row.get("review_score"), 8.0)
+    rev_count = int(row.get("review_count") or 45)
+    loc_score = _safe_float(row.get("location_score"))
+    clean_score = _safe_float(row.get("cleanliness_score"))
+    dist_km = _safe_float(row.get("distance_to_anchor_km"))
 
-def heuristic_score_for_hotel(row: dict) -> float:
-    """基于酒店现有数据计算启发式 AI 评分 (1-10)
-
-    综合三个维度：
-      1. review_score (50%) — Booking 综合评分
-      2. location_score (25%) — 位置评分
-      3. distance_to_centre (25%) — 距市中心距离
-
-    返回 1-10 的浮点数。
-    """
-    parts = []
-    weights = []
-
-    # 维度 1: review_score (Booking 评分，通常 0-10 或 1-10)
-    rev = _parse_float(row.get("review_score"))
-    if rev is not None and 0 < rev <= 10:
-        parts.append(rev)
-        weights.append(0.50)
-    elif rev is not None and rev > 10:
-        parts.append(max(1.0, min(10.0, rev / 10.0)))
-        weights.append(0.50)
-
-    # 维度 2: location_score
-    loc = _parse_float(row.get("location_score"))
-    if loc is not None and 0 < loc <= 10:
-        parts.append(loc)
-        weights.append(0.25)
-    elif loc is not None and loc > 10:
-        parts.append(max(1.0, min(10.0, loc / 10.0)))
-        weights.append(0.25)
-
-    # 维度 3: distance_to_centre（越近分越高）
-    dist = _parse_distance_miles(row.get("distance_to_centre"))
-    if dist is not None:
-        if dist <= 0.3:
-            dist_score = 10.0
-        elif dist <= 0.5:
-            dist_score = 9.0
-        elif dist <= 1.0:
-            dist_score = 8.0
-        elif dist <= 1.5:
-            dist_score = 7.0
-        elif dist <= 2.0:
-            dist_score = 6.0
-        elif dist <= 3.0:
-            dist_score = 5.0
-        elif dist <= 5.0:
-            dist_score = 4.0
-        elif dist <= 10.0:
-            dist_score = 3.0
+    # 1) 价格甜点分 (1-10)
+    if track == "hostel_dorm":
+        lo_sweet, hi_sweet = cfg.sweet_spot_hostel_cny  # (180, 420)
+        if nightly <= lo_sweet:
+            price_score = 9.8
+        elif nightly <= hi_sweet:
+            price_score = 9.6 - 1.5 * ((nightly - lo_sweet) / max(1, hi_sweet - lo_sweet))
+        elif nightly <= 700:
+            price_score = 8.1 - 2.3 * ((nightly - hi_sweet) / (700 - hi_sweet))
         else:
-            dist_score = 2.0
-        parts.append(dist_score)
-        weights.append(0.25)
+            price_score = max(4.2, 5.8 - (nightly - 700) / 150.0)
+    else:
+        lo_sweet, hi_sweet = cfg.sweet_spot_private_cny  # (480, 750)
+        if nightly <= lo_sweet:
+            price_score = 9.8
+        elif nightly <= hi_sweet:
+            price_score = 9.5 - 1.3 * ((nightly - lo_sweet) / max(1, hi_sweet - lo_sweet))
+        elif nightly <= cfg.max_nightly_price_cny:
+            price_score = 8.2 - 2.4 * (
+                (nightly - hi_sweet) / max(1, cfg.max_nightly_price_cny - hi_sweet)
+            )
+        else:
+            price_score = 4.5
 
-    if not parts:
-        return 5.0  # 无数据时返回中等分数
+    # 2) 贝叶斯评论数修正口碑分 (1-10)
+    prior_n, prior_mean = 70.0, 7.9
+    bayes = (rev_count * rev_score + prior_n * prior_mean) / (rev_count + prior_n)
+    # 将 7.5~9.6 区间拉伸到更有区分度的 6.5~9.8
+    rep_score = 6.5 + (bayes - 7.5) * 1.65
+    if rev_count >= 1000:
+        rep_score += 0.35
+    elif rev_count >= 400:
+        rep_score += 0.20
+    if clean_score is not None:
+        rep_score = 0.8 * rep_score + 0.2 * clean_score
+    rep_score = _clamp(rep_score)
 
-    total_weight = sum(weights)
-    if total_weight == 0:
-        return 5.0
-    weighted_sum = sum(p * w for p, w in zip(parts, weights))
-    normalized = weighted_sum / total_weight
+    # 3) 交通与街区安全分 (1-10)
+    ideal_km = profile.get("ideal_walk_km", 1.2)
+    max_km = profile.get("max_distance_km", 4.0)
+    if dist_km is not None:
+        if dist_km <= ideal_km:
+            transit_score = 9.6 - 0.5 * (dist_km / max(0.3, ideal_km))
+        else:
+            ratio = min(1.3, (dist_km - ideal_km) / max(0.5, max_km - ideal_km))
+            decay = 3.2 if transit_mode in ("luggage_transit", "luggage_flat") else 2.0
+            transit_score = 9.1 - decay * ratio
+    elif loc_score is not None:
+        transit_score = loc_score - 0.5
+    else:
+        transit_score = 7.6
 
-    return round(max(1.0, min(10.0, normalized)), 1)
+    if row.get("near_subway") == 1:
+        transit_score += 0.45 if transit_mode == "metro_sweet_spot" else 0.25
+
+    if loc_score is not None:
+        transit_score = 0.75 * transit_score + 0.25 * loc_score
+
+    zone_tag = row.get("zone_tag") or "normal"
+    if zone_tag == "recommended":
+        transit_score += 0.45
+    elif zone_tag == "avoid_warning":
+        transit_score -= 1.80
+    transit_score = _clamp(transit_score)
+
+    # 4) 拖箱与入住省心设施分 (1-10)
+    comfort_score = 7.8
+    elev = row.get("has_elevator")
+    if elev == 1:
+        comfort_score += 1.1 if transit_mode in ("luggage_transit", "luggage_flat") else 0.7
+    elif elev == 0:
+        comfort_score -= 1.5 if transit_mode in ("luggage_transit", "luggage_flat") else 0.9
+
+    if row.get("has_luggage_storage") == 1:
+        comfort_score += 0.55
+    if row.get("breakfast_included") == 1:
+        comfort_score += 0.60
+    if adults == 1 and track == "private_room" and row.get("private_bathroom") == 1:
+        comfort_score += 0.45
+
+    cons_raw = row.get("guest_cons_raw") or ""
+    if "噪音" in cons_raw or "隔音" in cons_raw:
+        comfort_score -= 0.45
+    if "爬坡" in cons_raw:
+        comfort_score -= 0.90
+    if "空调" in cons_raw:
+        comfort_score -= 0.70
+    comfort_score = _clamp(comfort_score)
+
+    # 5) 按城市特征合成总性价比分
+    if transit_mode == "metro_sweet_spot":
+        # 巴塞罗那 / 马德里：安全地铁圈 + 甜点价格权重更高
+        w_price, w_rep, w_tran, w_comf = 0.40, 0.28, 0.22, 0.10
+    elif transit_mode == "luggage_flat":
+        # 五渔村拉斯佩齐亚：平地近火车站权重最高
+        w_price, w_rep, w_tran, w_comf = 0.28, 0.25, 0.35, 0.12
+    else:
+        # 巴黎(2晚换乘) / 阿维尼翁 / 佛罗伦萨：火车站步行圈与电梯权重并重
+        w_price, w_rep, w_tran, w_comf = 0.31, 0.27, 0.30, 0.12
+
+    value_score = round(
+        _clamp(
+            price_score * w_price
+            + rep_score * w_rep
+            + transit_score * w_tran
+            + comfort_score * w_comf
+        ),
+        1,
+    )
+
+    # ---- 生成清晰易读的规则亮点与避雷提示（作为默认及无 API Key 时的可靠输出） ----
+    pros_parts: list[str] = []
+    anchor_name = row.get("anchor_name") or profile.get("anchor_name", "核心枢纽")
+    if dist_km is not None:
+        if dist_km <= 0.6:
+            pros_parts.append(f"步行约{int(max(2, round(dist_km * 13)))}分钟直达{anchor_name}({dist_km:.2f}km)")
+        else:
+            pros_parts.append(f"距{anchor_name} {dist_km:.2f}km")
+    elif row.get("district_name") and row.get("district_name") != "N/A":
+        pros_parts.append(f"位于{row['district_name']}")
+
+    if zone_tag == "recommended":
+        pros_parts.append("核心安全推荐街区")
+    if row.get("near_subway") == 1:
+        pros_parts.append("近地铁口")
+    if elev == 1:
+        pros_parts.append("有电梯免扛箱")
+    if row.get("has_luggage_storage") == 1:
+        pros_parts.append("支持寄存行李/24h前台")
+    if row.get("breakfast_included") == 1:
+        pros_parts.append("含早餐")
+    if adults == 1 and track == "private_room":
+        rt = (row.get("room_type") or "").lower()
+        if "double" in rt or "twin" in rt or "queen" in rt:
+            pros_parts.append("1人独享双人房优惠价")
+        elif row.get("private_bathroom") == 1:
+            pros_parts.append("1人独立房带独卫")
+    pros_parts.append(f"{rev_score:.1f}分/{rev_count}条评价验证")
+
+    cons_parts: list[str] = []
+    if cons_raw:
+        cons_parts.append(cons_raw)
+    if track == "hostel_dorm":
+        cons_parts.append("多人间床位（需自备耳塞/挂锁）")
+    elif row.get("private_bathroom") == 0:
+        cons_parts.append("公共卫浴（非独卫）")
+    if elev is None and int(row.get("detail_scraped") or 0) == 1:
+        cons_parts.append("详情未明确标注电梯，大件行李建议留言确认楼层")
+    if not cons_parts:
+        cons_parts.append("未检出明显硬伤，免费取消可先锁房保底")
+
+    # 场景标签
+    if zone_tag == "avoid_warning":
+        rule_tag = "⚠️ 街区/地形需谨慎"
+    elif track == "hostel_dorm" and value_score >= 8.3:
+        rule_tag = "🎒 1人青旅高性价比"
+    elif adults == 1 and track == "private_room" and nightly <= 720:
+        rule_tag = "🛏️ 1人独享房间甜点"
+    elif dist_km is not None and dist_km <= 0.75 and elev == 1:
+        rule_tag = "🧳 车站拖箱极省心"
+    elif nightly <= (cfg.sweet_spot_private_cny[1] if track == "private_room" else cfg.sweet_spot_hostel_cny[1]):
+        rule_tag = "💰 甜点价高口碑"
+    else:
+        rule_tag = "⭐ 稳妥品质备选"
+
+    return {
+        "value_score": value_score,
+        "rule_pros": " · ".join(pros_parts[:5]),
+        "rule_cons": "；".join(cons_parts[:3]),
+        "rule_tag": rule_tag,
+    }
 
 
-def run_heuristic_scoring(db_path: str):
-    """本地启发式评分：逐行计算并写入 ai_score"""
+# ==================== 第二层：Gemini 同城横向 PK ====================
+
+def _call_gemini_rest_sync(prompt_text: str, system_text: str) -> list[dict]:
+    """调用当前官方 Gemini Interactions API (gemini-helium + JSON Schema 结构化输出)。
+    密钥仅通过 HTTP Header (x-goog-api-key) 传递，绝不暴露于 URL 或日志。
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+    payload = {
+        "model": GEMINI_MODEL,
+        "system_instruction": system_text,
+        "input": prompt_text,
+        "store": False,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "hotels": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "integer"},
+                                "ai_score": {"type": "number"},
+                                "ai_tag": {"type": "string"},
+                                "ai_pros": {"type": "string"},
+                                "ai_cons": {"type": "string"},
+                            },
+                            "required": ["id", "ai_score", "ai_tag", "ai_pros", "ai_cons"],
+                        },
+                    }
+                },
+                "required": ["hotels"],
+            },
+        },
+    }
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Api-Revision": "2026-05-20",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        resp_data = json.loads(resp.read().decode("utf-8"))
+
+    # 从 Interactions API 的 steps[type=='model_output'] 提取最终 JSON 文本
+    text_chunks: list[str] = []
+    for step in resp_data.get("steps") or []:
+        if step.get("type") == "model_output":
+            for part in step.get("content") or []:
+                if part.get("type") == "text" and part.get("text"):
+                    text_chunks.append(part["text"])
+
+    raw_json = "".join(text_chunks).strip()
+    if not raw_json and resp_data.get("output_text"):
+        raw_json = str(resp_data["output_text"]).strip()
+    if not raw_json:
+        raise RuntimeError("Interactions API 未返回 model_output 文本")
+
+    parsed = json.loads(raw_json)
+    if isinstance(parsed, dict) and "hotels" in parsed:
+        return parsed["hotels"]
+    if isinstance(parsed, list):
+        return parsed
+    raise ValueError("Gemini 返回 JSON 结构不符合预期列表")
+
+
+PK_SYSTEM_PROMPT = (
+    "你是一位严苛、务实的欧洲自由行选酒店参谋。用户正在挑选2027年7-8月欧洲6城17晚住宿，"
+    "预算上限¥1000/晚，核心诉求是【高性价比甜点优先 + 安全便利不踩雷】。"
+    "你会收到同一城市、同一入住人数下的候选酒店真实档案列表。"
+    "请对它们做【同城横向对比】，必须拉开分数梯度（禁止全部打9-10分，推荐区间 6.2~9.5，精确到小数点后1位）："
+    "1) 巴黎/阿维尼翁/五渔村拉斯佩齐亚/佛罗伦萨需重点考量距火车站拖箱距离、有无电梯、是否爬坡；"
+    "2) 巴塞罗那/马德里只要街区安全且近地铁，优先奖励 ¥500-750/晚的高口碑甜点房；"
+    "3) 1人模式下若独立单/双人间只比青旅床位贵一点但体验大幅跃升，请明确指出；"
+    "4) 严禁编造输入中不存在的设施或距离数据。"
+    "请严格输出 JSON 数组，每个元素格式为："
+    '{"id": 整数ID, "ai_score": 浮点数(6.0-9.6), "ai_tag": "不超过9字标签(带emoji)", '
+    '"ai_pros": "35字内核心推荐亮点", "ai_cons": "35字内真实避雷点或注意事项"}'
+)
+
+
+async def _evaluate_group_gemini(
+    city: str,
+    adults: int,
+    candidates: list[dict],
+    cfg: ScraperConfig,
+    sem: asyncio.Semaphore,
+) -> dict[int, dict]:
+    """对同城同人数模式的 Top 候选执行一次 Gemini 横向对比，返回 {row_id: eval_dict}"""
+    profile = cfg.CITY_PROFILES.get(city, {})
+    items_for_prompt = []
+    for r in candidates:
+        items_for_prompt.append({
+            "id": r["id"],
+            "hotel_name": r["hotel_name"],
+            "track": "青旅床位" if r.get("accommodation_track") == "hostel_dorm" else "独立房间",
+            "room_type": r.get("room_type"),
+            "private_bathroom": bool(r.get("private_bathroom")),
+            "nightly_price_cny_tax_incl": r.get("nightly_price_cny"),
+            "review_score": r.get("review_score"),
+            "review_count": r.get("review_count"),
+            "cleanliness_score": r.get("cleanliness_score"),
+            "district": r.get("district_name"),
+            "zone_safety": r.get("zone_tag"),
+            "distance_to_anchor_km": r.get("distance_to_anchor_km"),
+            "anchor_name": r.get("anchor_name"),
+            "near_subway": bool(r.get("near_subway")),
+            "has_elevator": r.get("has_elevator"),
+            "has_luggage_storage": r.get("has_luggage_storage"),
+            "breakfast_included": bool(r.get("breakfast_included")),
+            "objective_value_score": r.get("value_score"),
+            "guest_review_notes": (r.get("guest_pros_raw") or "")[:220],
+            "detected_risks": r.get("guest_cons_raw") or "无",
+        })
+
+    user_prompt = (
+        f"城市: {profile.get('city_cn', city)} ({city}) | 入住人数: {adults} 成人\n"
+        f"城市交通锚点: {profile.get('anchor_name', '')} | 模式特征: {profile.get('transit_mode', '')}\n"
+        f"候选酒店列表 ({len(items_for_prompt)} 家):\n"
+        f"{json.dumps(items_for_prompt, ensure_ascii=False, indent=2)}"
+    )
+
+    async with sem:
+        for attempt in range(1, 3):
+            try:
+                res_list = await asyncio.to_thread(
+                    _call_gemini_rest_sync, user_prompt, PK_SYSTEM_PROMPT
+                )
+                mapped: dict[int, dict] = {}
+                for item in res_list:
+                    rid = item.get("id")
+                    sc = _safe_float(item.get("ai_score"))
+                    if rid is not None and sc is not None:
+                        mapped[int(rid)] = {
+                            "ai_score": f"{_clamp(sc):.1f}",
+                            "ai_tag": str(item.get("ai_tag") or "").strip()[:24],
+                            "ai_pros": str(item.get("ai_pros") or "").strip()[:140],
+                            "ai_cons": str(item.get("ai_cons") or "").strip()[:140],
+                        }
+                logger.info(f"  ✓ Gemini 横向 PK 完成: {city} ({adults}成人) → {len(mapped)} 家获差异化点评")
+                return mapped
+            except urllib.error.HTTPError as e:
+                logger.warning(f"  ⚠ Gemini HTTP {e.code} ({city}·{adults}人, 第{attempt}次)")
+                if e.code in (429, 500, 503) and attempt < 2:
+                    await asyncio.sleep(3)
+                    continue
+                break
+            except Exception as e:
+                logger.warning(f"  ⚠ Gemini 调用失败 ({city}·{adults}人): {type(e).__name__}")
+                break
+    return {}
+
+
+# ==================== 主评估流水线 ====================
+
+async def evaluate_all_v2_records(db_path: str, cfg: ScraperConfig) -> tuple[int, int]:
+    """对所有 V7 记录计算客观性价比分，并对每城每人数最新 Top 10 执行 AI/规则点评"""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute("SELECT * FROM hotels").fetchall()
-        updated = 0
-        for row in rows:
-            score = heuristic_score_for_hotel(dict(row))
-            conn.execute(
-                "UPDATE hotels SET ai_score = ? WHERE id = ?",
-                (str(score), row["id"]),
-            )
-            updated += 1
-        conn.commit()
-        logger.info(f"✅ 本地启发式评分完成：{updated} 条记录已更新")
-        return updated
-    except Exception:
-        conn.rollback()
-        raise
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM hotels WHERE schema_version >= ?", (cfg.SCHEMA_VERSION,)
+            ).fetchall()
+        ]
     finally:
         conn.close()
 
+    if not rows:
+        logger.info("当前数据库中尚无新口径 (schema_version >= 2) 的酒店记录。")
+        return 0, 0
 
-def count_hotels_by_city(db_path: str, city: str) -> int:
-    """统计指定城市的酒店记录数"""
+    # Step 1: 计算全部记录的确定性客观性价比分与规则点评
+    updates: dict[int, dict] = {}
+    for r in rows:
+        obj = compute_objective_evaluation(r, cfg)
+        r["value_score"] = obj["value_score"]
+        updates[r["id"]] = {
+            "value_score": obj["value_score"],
+            "ai_score": f"{obj['value_score']:.1f}",
+            "ai_pros": obj["rule_pros"],
+            "ai_cons": obj["rule_cons"],
+            "ai_tag": obj["rule_tag"],
+        }
+
+    # Step 2: 抽取每个 (city, adults) 的最新去重 Top 10，若配置了 GEMINI_API_KEY 则做横向 PK
+    gemini_count = 0
+    if _has_valid_gemini_key():
+        logger.info(f"🤖 检测到有效 GEMINI_API_KEY，启用 Gemini ({GEMINI_MODEL}) 同城横向 PK …")
+        # 按 (city, adults, hotel_name) 取最新一条
+        latest_by_hotel: dict[tuple[str, int, str], dict] = {}
+        for r in sorted(rows, key=lambda x: (x.get("scraped_at") or "", x["id"]), reverse=True):
+            k = (r["city"], int(r.get("adults") or 2), r["hotel_name"])
+            if k not in latest_by_hotel:
+                latest_by_hotel[k] = r
+
+        grouped: dict[tuple[str, int], list[dict]] = {}
+        for (city, ad, _), rec in latest_by_hotel.items():
+            grouped.setdefault((city, ad), []).append(rec)
+
+        sem = asyncio.Semaphore(AI_CONCURRENCY)
+        tasks = []
+        for (city, ad), recs in grouped.items():
+            top10 = sorted(recs, key=lambda x: x.get("value_score") or 0.0, reverse=True)[:10]
+            tasks.append(_evaluate_group_gemini(city, ad, top10, cfg, sem))
+
+        pk_results = await asyncio.gather(*tasks)
+        for group_map in pk_results:
+            for rid, ai_info in group_map.items():
+                if rid in updates:
+                    if ai_info.get("ai_score"):
+                        updates[rid]["ai_score"] = ai_info["ai_score"]
+                    if ai_info.get("ai_pros"):
+                        updates[rid]["ai_pros"] = ai_info["ai_pros"]
+                    if ai_info.get("ai_cons"):
+                        updates[rid]["ai_cons"] = ai_info["ai_cons"]
+                    if ai_info.get("ai_tag"):
+                        updates[rid]["ai_tag"] = ai_info["ai_tag"]
+                    gemini_count += 1
+    else:
+        logger.info("📐 本地未配置 GEMINI_API_KEY，已由【确定性客观性价比公式 + 详情规则提炼引擎】生成差异化评分与点评。")
+
+    # Step 3: 批量写回 SQLite
     conn = sqlite3.connect(db_path)
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM hotels WHERE city = ?", (city,)
-        ).fetchone()
-        return row[0] if row else 0
-    finally:
-        conn.close()
-
-
-def update_ai_score_for_city(db_path: str, city: str, score: int) -> int:
-    """将 AI 评分写入指定城市的所有酒店行，返回更新的行数"""
-    conn = sqlite3.connect(db_path)
-    try:
-        cursor = conn.execute(
-            "UPDATE hotels SET ai_score = ? WHERE city = ?",
-            (str(score), city),
+        conn.executemany(
+            """
+            UPDATE hotels
+            SET value_score = :value_score,
+                ai_score    = :ai_score,
+                ai_pros     = :ai_pros,
+                ai_cons     = :ai_cons,
+                ai_tag      = :ai_tag
+            WHERE id = :id
+            """,
+            [{"id": rid, **vals} for rid, vals in updates.items()],
         )
         conn.commit()
-        return cursor.rowcount
     finally:
         conn.close()
 
-
-def build_user_message(city_info: dict) -> str:
-    """根据城市信息构建发送给 AI 的查询文本"""
-    city = city_info.get("city", "Unknown")
-    notes = city_info.get("notes", "")
-    eval_focus = CITY_EVAL_PROFILES.get(city, "")
-    parts = [f"住宿搜索区域: {city}"]
-    if notes:
-        parts.append(f"行程备注: {notes}")
-    if eval_focus:
-        parts.append(f"城市评估重点: {eval_focus}")
-    return "\n".join(parts)
-
-
-def _extract_score(raw: str) -> int | None:
-    """从 Gemini 输出中提取 1-10 的整数分数。
-
-    兼容多种常见输出格式：
-      "8" / "8分" / "评分：8" / "8/10" / "8 out of 10" / "八分"
-    """
-    if not raw:
-        return None
-    text = raw.strip()
-
-    # 1) "X/10" 或 "X out of 10"：优先取分子，避免误取分母里的 10
-    m = re.search(r'(\d+(?:\.\d+)?)\s*/\s*10', text)
-    if m:
-        val = float(m.group(1))
-        if 1 <= val <= 10:
-            return int(round(val))
-
-    # 2) "X分" / "X points"
-    m = re.search(r'(\d+(?:\.\d+)?)\s*(?:分|points?)', text, re.IGNORECASE)
-    if m:
-        val = float(m.group(1))
-        if 1 <= val <= 10:
-            return int(round(val))
-
-    # 3) 独立数字 1-10
-    m = re.search(r'\b(10|[1-9])\b', text)
-    if m:
-        return int(m.group(1))
-
-    # 4) 汉字数字（应对模型偶尔用中文输出）
-    zh_map = {
-        "十": 10, "九": 9, "八": 8, "七": 7, "六": 6,
-        "五": 5, "四": 4, "三": 3, "二": 2, "一": 1, "零": 0,
-    }
-    for zh, num in zh_map.items():
-        if zh in text:
-            return num
-
-    return None
-
-
-# ==================== 异步 API 调用 ====================
-
-async def evaluate_city(
-    city_info: dict,
-    semaphore: asyncio.Semaphore,
-    max_retries: int = 3,
-) -> tuple[str, int | None, str | None]:
-    """异步调用 Google Gemini API 评估一个城市的便利程度
-
-    返回 (city_name, score, error_message) 三元组：
-      - score 为 None 表示评估失败
-      - error_message 仅在失败时非空
-
-    错误分类：
-      - 可重试错误（网络超时/连接重置/限速）：指数退避重试
-      - 不可重试错误（认证失败/参数错误）：立即放弃，不浪费重试次数
-    """
-    city = city_info.get("city", "Unknown")
-    user_message = build_user_message(city_info)
-
-    genai = _get_genai()
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel(GEMINI_MODEL, system_instruction=SYSTEM_PROMPT)
-
-    async with semaphore:
-        last_error = None
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                response = await model.generate_content_async(
-                    contents=user_message,
-                    generation_config=genai.types.GenerationConfig(
-                        temperature=0.3,
-                        max_output_tokens=256,
-                    ),
-                )
-
-                # 读取模型最终回答文本（数字分数）。被安全策略拦截时 text 可能为空。
-                raw = ""
-                try:
-                    raw = (response.text or "").strip()
-                except Exception:
-                    raw = ""
-
-                # 模型返回空文字：打印完整 response 对象，便于定位是被安全拦截
-                # 还是字段缺失（而非静默跳过）。
-                if not raw:
-                    logger.error(
-                        f"  ✗ {city} 模型返回空文字，完整响应对象如下:\n{response}"
-                    )
-                    return (city, None, "模型返回空文字（完整响应已打印到日志）")
-
-                score = _extract_score(raw)
-                if score is not None:
-                    logger.info(f"  ✓ {city} → {score} 分")
-                    return (city, score, None)
-                else:
-                    logger.warning(f"  ⚠ {city} 无法解析分数，原始输出: {raw[:80]}")
-                    # 解析失败不是网络错误，直接放弃重试
-                    return (city, None, f"无法解析 API 输出: {raw[:80]}")
-
-            except Exception as e:
-                last_error = e
-                error_str = str(e)
-
-                if _is_retryable_error(e):
-                    if attempt < max_retries:
-                        backoff = 2 ** attempt  # 指数退避：2s, 4s, 8s
-                        logger.warning(
-                            f"  ⚠ {city} 网络错误 (第 {attempt}/{max_retries} 次): "
-                            f"{type(e).__name__}: {error_str[:80]}"
-                        )
-                        logger.info(f"    将等待 {backoff}s 后重试 …")
-                        await asyncio.sleep(backoff)
-                        continue
-                    else:
-                        logger.error(
-                            f"  ✗ {city} 重试 {max_retries} 次后仍然失败: "
-                            f"{type(e).__name__}: {error_str[:80]}"
-                        )
-                else:
-                    # 不可重试错误（认证/参数等）：立即放弃
-                    logger.error(
-                        f"  ✗ {city} API 错误（不可重试）: "
-                        f"{type(e).__name__}: {error_str[:120]}"
-                    )
-                    break  # 不重试
-
-        return (city, None, f"{type(last_error).__name__}: {str(last_error)[:200]}")
-
-
-# ==================== 主入口 ====================
-
-async def run_async_evaluation(db_path: str, cities: list[dict]):
-    """异步并发评估所有城市，返回 (scored, failed, error_details)"""
-    semaphore = asyncio.Semaphore(AI_CONCURRENCY)
-
-    logger.info(f"  并发度: {AI_CONCURRENCY} | 城市数: {len(cities)}")
-
-    # 同时发起所有请求，semaphore 控制并发数
-    tasks = [evaluate_city(city_info, semaphore) for city_info in cities]
-    results = await asyncio.gather(*tasks)
-
-    scored = 0
-    failed = 0
-    error_details: list[tuple[str, str]] = []
-
-    for city_name, score, error_msg in results:
-        if score is not None:
-            updated = update_ai_score_for_city(db_path, city_name, score)
-            logger.info(f"  → 已更新 {updated} 条 {city_name} 酒店记录")
-            scored += 1
-        else:
-            logger.warning(f"  → 最终失败，跳过 {city_name}")
-            if error_msg:
-                error_details.append((city_name, error_msg))
-            failed += 1
-
-    return scored, failed, error_details
+    logger.info(f"✅ 评估完成：更新 {len(updates)} 条记录 (其中 Gemini 横向精评 {gemini_count} 条)")
+    return len(updates), gemini_count
 
 
 def main():
-    db_path = get_db_path()
-
-    # 1. 确保 ai_score 列存在
-    ensure_ai_score_column(db_path)
-
-    # 2. 从 config.py 的 CITY_TASKS 中读取城市数据
-    cities = get_unique_cities_from_tasks()
-    logger.info(f"从 CITY_TASKS 读取到 {len(cities)} 个城市:\n")
-    for i, c in enumerate(cities):
-        hotel_count = count_hotels_by_city(db_path, c["city"])
-        logger.info(f"  {i + 1}. {c['city']} ({c['notes']}) — 数据库 {hotel_count} 条记录")
-
-    # ---- 检测 API Key 是否为占位符 ----
-    if _is_placeholder_api_key(GEMINI_API_KEY):
-        logger.warning("=" * 50)
-        logger.warning("⚠️  GEMINI_API_KEY 为占位符，将使用本地启发式评分模式")
-        logger.warning("  如需 AI 评分，请在环境变量中配置真实 GEMINI_API_KEY")
-        logger.warning("  当前将综合 review_score + location_score + distance_to_centre 计算评分")
-        logger.warning("=" * 50)
-        run_heuristic_scoring(db_path)
-        logger.info(f"\n{'=' * 40}")
-        logger.info(f"  启发式评分完成")
-        logger.info(f"  数据库: {db_path}")
-        logger.info(f"{'=' * 40}")
-        return
-
-    if not cities:
-        logger.info("CITY_TASKS 为空，退出。")
-        return
-
-    # 3. 异步并发评分
-    logger.info(f"\n{'=' * 40}")
-    logger.info(f"  开始并发 AI 评分 (V2 · Async · Gemini)")
-    logger.info(f"{'=' * 40}")
-
-    scored, failed, error_details = asyncio.run(
-        run_async_evaluation(db_path, cities)
-    )
-
-    # 4. 汇总报告
-    logger.info(f"\n{'=' * 40}")
-    logger.info(f"  评估完成：成功 {scored} 个城市，失败 {failed} 个")
-    if error_details:
-        logger.info(f"  失败详情:")
-        for city_name, err in error_details:
-            logger.info(f"    - {city_name}: {err[:150]}")
-    logger.info(f"  数据库: {db_path}")
-    logger.info(f"{'=' * 40}")
+    cfg = ScraperConfig()
+    db_path = init_db(cfg.db_file)
+    asyncio.run(evaluate_all_v2_records(db_path, cfg))
 
 
 if __name__ == "__main__":

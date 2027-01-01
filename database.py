@@ -1,15 +1,10 @@
 """
-SQLite 数据库模块
-负责创建数据表、写入爬取结果、查询历史数据
-
-V4 更新：
-  - 移除 price_per_score 列（不再计算性价比）
-  - 新增 location_score 列（位置评分）
-  - 新增 distance_to_centre 列（距市中心距离 / 地理位置描述）
-  - 自动迁移旧数据库结构
-  - checkin 列为入住日期，checkout 列为退房日期
+SQLite 数据库模块 (V7)
+负责无损增量迁移 hotels 表、管理 hotel_preferences（备选/淘汰持久化表）与 flights 机票表，
+并提供按最新口径聚合 + 历史最低/上次价格涨跌对比查询。
 """
 
+from datetime import datetime
 import logging
 import sqlite3
 from pathlib import Path
@@ -17,11 +12,53 @@ from typing import Optional
 
 logger = logging.getLogger("BookingScraper.DB")
 
+# V7 新增列定义 (column_name, column_type)
+HOTEL_V7_COLUMNS: list[tuple[str, str]] = [
+    ("location_desc", "TEXT"),
+    ("location_score", "TEXT"),
+    ("distance_to_centre", "TEXT"),
+    ("ai_score", "TEXT"),
+    ("checkin", "TEXT"),
+    ("checkout", "TEXT"),
+    ("schema_version", "INTEGER"),
+    ("adults", "INTEGER"),
+    ("stay_nights", "INTEGER"),
+    ("total_price_cny", "REAL"),
+    ("taxes_cny", "REAL"),
+    ("final_total_cny", "REAL"),
+    ("nightly_price_cny", "REAL"),
+    ("per_person_nightly_cny", "REAL"),
+    ("accommodation_track", "TEXT"),
+    ("property_type", "TEXT"),
+    ("private_bathroom", "INTEGER"),
+    ("free_cancellation", "INTEGER"),
+    ("breakfast_included", "INTEGER"),
+    ("review_count", "INTEGER"),
+    ("district_name", "TEXT"),
+    ("near_subway", "INTEGER"),
+    ("lat", "REAL"),
+    ("lng", "REAL"),
+    ("distance_to_anchor_km", "REAL"),
+    ("anchor_name", "TEXT"),
+    ("zone_tag", "TEXT"),
+    ("has_elevator", "INTEGER"),
+    ("has_luggage_storage", "INTEGER"),
+    ("cleanliness_score", "REAL"),
+    ("sub_scores_json", "TEXT"),
+    ("guest_pros_raw", "TEXT"),
+    ("guest_cons_raw", "TEXT"),
+    ("value_score", "REAL"),
+    ("ai_pros", "TEXT"),
+    ("ai_cons", "TEXT"),
+    ("ai_tag", "TEXT"),
+    ("detail_scraped", "INTEGER"),
+]
 
-# ==================== 数据库初始化 ====================
+
+# ==================== 数据库初始化与无损迁移 ====================
 
 def init_db(db_path: str = "booking_data.db") -> str:
-    """初始化 SQLite 数据库，创建表（如不存在），返回数据库绝对路径"""
+    """初始化 SQLite 数据库，保留全部旧数据并增量添加新列，返回数据库绝对路径"""
     abs_path = str(Path(db_path).resolve())
 
     conn = sqlite3.connect(abs_path)
@@ -45,40 +82,40 @@ def init_db(db_path: str = "booking_data.db") -> str:
             )
         """)
 
-        # ---- 向前兼容迁移 ----
-        _migrate_add_column(conn, "hotels", "location_desc", "TEXT")
-        _migrate_add_column(conn, "hotels", "location_score", "TEXT")
-        _migrate_add_column(conn, "hotels", "distance_to_centre", "TEXT")
-        _migrate_add_column(conn, "hotels", "ai_score", "TEXT")
-        _migrate_add_column(conn, "hotels", "checkin", "TEXT")
-        _migrate_add_column(conn, "hotels", "checkout", "TEXT")
-
         # price_usd → price_cny 列重命名（向前兼容旧数据库）
         _migrate_rename_column(conn, "hotels", "price_usd", "price_cny")
 
-        # 为常用查询字段建索引
+        # 增量添加全部 V7 精细化选房字段（不破坏既有 506 条历史数据）
+        for col_name, col_type in HOTEL_V7_COLUMNS:
+            _migrate_add_column(conn, "hotels", col_name, col_type)
+
+        # 用户选房偏好持久化表（⭐备选 shortlist / ❌淘汰 blacklist）
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_scraped_at
-            ON hotels(scraped_at)
+            CREATE TABLE IF NOT EXISTS hotel_preferences (
+                city       TEXT NOT NULL,
+                hotel_name TEXT NOT NULL,
+                status     TEXT NOT NULL,
+                note       TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (city, hotel_name)
+            )
         """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_hotel_name
-            ON hotels(hotel_name)
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_city_checkin
-            ON hotels(city, checkin)
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_checkin_checkout
-            ON hotels(checkin, checkout)
-        """)
+
+        # 常用查询索引
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_scraped_at ON hotels(scraped_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hotel_name ON hotels(hotel_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_city_checkin ON hotels(city, checkin)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_checkin_checkout ON hotels(checkin, checkout)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_v7_lookup "
+            "ON hotels(schema_version, city, adults, hotel_name)"
+        )
         conn.commit()
         logger.info(f"✓ 数据库已就绪: {abs_path}")
     finally:
         conn.close()
 
-    # 确保 flights 表结构一致（CI 合并机票库时需要 booking_link 列，防止列数不匹配）
+    # 确保 flights 表结构一致（CI 合并机票库时需要 booking_link 列）
     init_flights_table(abs_path)
 
     return abs_path
@@ -106,28 +143,44 @@ def _migrate_rename_column(conn: sqlite3.Connection, table: str,
         logger.info(f"⚡ 数据库迁移：{old_name} → {new_name}")
 
 
-# ==================== 数据写入 ====================
+# ==================== 酒店数据写入 ====================
+
+HOTEL_INSERT_FIELDS: list[str] = [
+    "hotel_name", "price_cny", "room_type", "review_score",
+    "detail_link", "location_desc", "location_score", "distance_to_centre",
+    "city", "checkin", "checkout", "scraped_at",
+    "schema_version", "adults", "stay_nights",
+    "total_price_cny", "taxes_cny", "final_total_cny",
+    "nightly_price_cny", "per_person_nightly_cny",
+    "accommodation_track", "property_type",
+    "private_bathroom", "free_cancellation", "breakfast_included",
+    "review_count", "district_name", "near_subway",
+    "lat", "lng", "distance_to_anchor_km", "anchor_name", "zone_tag",
+    "has_elevator", "has_luggage_storage", "cleanliness_score",
+    "sub_scores_json", "guest_pros_raw", "guest_cons_raw",
+    "value_score", "ai_score", "ai_pros", "ai_cons", "ai_tag", "detail_scraped",
+]
+
 
 def insert_records(db_path: str, records: list[dict]) -> int:
-    """批量插入爬取记录，返回插入条数"""
+    """批量插入爬取记录（兼容旧字段字典与 V7 全字段字典），返回插入条数"""
     if not records:
         return 0
 
+    normalized = []
+    for rec in records:
+        row = {field: rec.get(field) for field in HOTEL_INSERT_FIELDS}
+        normalized.append(row)
+
+    cols_sql = ", ".join(HOTEL_INSERT_FIELDS)
+    vals_sql = ", ".join(f":{f}" for f in HOTEL_INSERT_FIELDS)
+
     conn = sqlite3.connect(db_path)
     try:
-        sql = """
-            INSERT INTO hotels
-                (hotel_name, price_cny, room_type, review_score,
-                 detail_link, location_desc, location_score, distance_to_centre,
-                 city, checkin, checkout, scraped_at)
-            VALUES
-                (:hotel_name, :price_cny, :room_type, :review_score,
-                 :detail_link, :location_desc, :location_score, :distance_to_centre,
-                 :city, :checkin, :checkout, :scraped_at)
-        """
-        conn.executemany(sql, records)
+        sql = f"INSERT INTO hotels ({cols_sql}) VALUES ({vals_sql})"
+        conn.executemany(sql, normalized)
         conn.commit()
-        count = conn.total_changes
+        count = len(normalized)
         logger.info(f"✓ 已写入数据库 {count} 条记录")
         return count
     except Exception:
@@ -137,7 +190,148 @@ def insert_records(db_path: str, records: list[dict]) -> int:
         conn.close()
 
 
-# ==================== 数据查询 ====================
+# ==================== 用户偏好管理（备选 / 淘汰） ====================
+
+def set_hotel_preference(
+    db_path: str,
+    city: str,
+    hotel_name: str,
+    status: str,
+    note: str = "",
+) -> None:
+    """设置或清除酒店人工标记：status 可为 'shortlist' | 'blacklist' | 'neutral'"""
+    conn = sqlite3.connect(db_path)
+    try:
+        if status == "neutral" or not status:
+            conn.execute(
+                "DELETE FROM hotel_preferences WHERE city = ? AND hotel_name = ?",
+                (city, hotel_name),
+            )
+        else:
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """
+                INSERT INTO hotel_preferences (city, hotel_name, status, note, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(city, hotel_name) DO UPDATE SET
+                    status = excluded.status,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (city, hotel_name, status, note, now_str),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_hotel_preferences(db_path: str) -> dict[tuple[str, str], dict]:
+    """返回 {(city, hotel_name): {'status': ..., 'note': ..., 'updated_at': ...}}"""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='hotel_preferences'"
+        )
+        if cur.fetchone() is None:
+            return {}
+        rows = conn.execute("SELECT * FROM hotel_preferences").fetchall()
+        return {(r["city"], r["hotel_name"]): dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def get_blacklisted_hotels(db_path: str, city: Optional[str] = None) -> set[str]:
+    """获取指定城市（或全部）已被标记为淘汰拉黑的酒店名称集合"""
+    prefs = get_hotel_preferences(db_path)
+    result = set()
+    for (p_city, h_name), info in prefs.items():
+        if info.get("status") == "blacklist":
+            if city is None or p_city == city:
+                result.add(h_name)
+    return result
+
+
+# ==================== V7 选房快照与历史涨跌聚合查询 ====================
+
+def get_latest_v2_hotels(
+    db_path: str,
+    cities: Optional[list[str]] = None,
+    adults: Optional[int] = None,
+    schema_version: int = 2,
+) -> list[dict]:
+    """查询最新口径下每家酒店（按 city + adults + hotel_name 去重取最新一次抓取）的快照，
+    并自动附带历史最低单晚价、上一次单晚价、价格涨跌差额与用户备选/淘汰状态。
+    """
+    if not Path(db_path).exists():
+        return []
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        where_clauses = ["schema_version >= ?"]
+        params: list = [schema_version]
+
+        if cities:
+            placeholders = ",".join("?" for _ in cities)
+            where_clauses.append(f"city IN ({placeholders})")
+            params.extend(cities)
+
+        if adults is not None:
+            where_clauses.append("adults = ?")
+            params.append(adults)
+
+        where_sql = " AND ".join(where_clauses)
+        rows = conn.execute(
+            f"SELECT * FROM hotels WHERE {where_sql} ORDER BY scraped_at DESC, id DESC",
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    prefs = get_hotel_preferences(db_path)
+
+    # 按 (city, adults, hotel_name) 聚合：第一条为最新快照，其余为历史记录计算涨跌
+    grouped: dict[tuple[str, int, str], list[dict]] = {}
+    for r in rows:
+        d = dict(r)
+        key = (d.get("city") or "", int(d.get("adults") or 2), d.get("hotel_name") or "")
+        grouped.setdefault(key, []).append(d)
+
+    snapshots: list[dict] = []
+    for (city, ad, h_name), history in grouped.items():
+        latest = dict(history[0])
+        curr_nightly = latest.get("nightly_price_cny")
+
+        prev_prices = [
+            h["nightly_price_cny"]
+            for h in history[1:]
+            if h.get("nightly_price_cny") is not None
+        ]
+        all_prices = [
+            h["nightly_price_cny"]
+            for h in history
+            if h.get("nightly_price_cny") is not None
+        ]
+
+        latest["history_runs"] = len(history)
+        latest["hist_min_nightly_cny"] = min(all_prices) if all_prices else curr_nightly
+        latest["prev_nightly_cny"] = prev_prices[0] if prev_prices else None
+
+        if curr_nightly is not None and latest["prev_nightly_cny"] is not None:
+            latest["price_delta_vs_prev"] = round(curr_nightly - latest["prev_nightly_cny"], 1)
+        else:
+            latest["price_delta_vs_prev"] = 0.0
+
+        pref = prefs.get((city, h_name), {})
+        latest["pref_status"] = pref.get("status", "neutral")
+        latest["pref_note"] = pref.get("note", "")
+        snapshots.append(latest)
+
+    return snapshots
+
+
+# ==================== 基础数据查询 ====================
 
 def get_record_count(db_path: str) -> int:
     """查询数据库中的总记录数"""
@@ -153,9 +347,7 @@ def get_latest_scrape_time(db_path: str) -> Optional[str]:
     """查询最近一次抓取的时间"""
     conn = sqlite3.connect(db_path)
     try:
-        row = conn.execute(
-            "SELECT MAX(scraped_at) FROM hotels"
-        ).fetchone()
+        row = conn.execute("SELECT MAX(scraped_at) FROM hotels").fetchone()
         return row[0] if row else None
     finally:
         conn.close()
@@ -174,7 +366,7 @@ def get_all_records(db_path: str, limit: int = 100) -> list[dict]:
         conn.close()
 
 
-# ==================== 机票数据表 ====================
+# ==================== 机票数据表（保持既有接口完全兼容） ====================
 
 def init_flights_table(db_path: str = "booking_data.db") -> str:
     """初始化 flights 数据表（与 hotels 同库），返回数据库绝对路径"""
@@ -198,22 +390,17 @@ def init_flights_table(db_path: str = "booking_data.db") -> str:
             )
         """)
 
-        # 向前兼容迁移
         _migrate_add_column(conn, "flights", "price_num", "REAL")
         _migrate_add_column(conn, "flights", "airline_info", "TEXT")
         _migrate_add_column(conn, "flights", "booking_link", "TEXT")
         _migrate_add_column(conn, "flights", "cabin_class", "TEXT")
         _migrate_add_column(conn, "flights", "adults", "INTEGER")
 
-        # 索引
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_flight_scraped_at
-            ON flights(scraped_at)
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_flight_route
-            ON flights(origin, destination, flight_date)
-        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_flight_scraped_at ON flights(scraped_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_flight_route "
+            "ON flights(origin, destination, flight_date)"
+        )
         conn.commit()
         logger.info(f"✓ 机票数据表已就绪: {abs_path}")
     finally:
