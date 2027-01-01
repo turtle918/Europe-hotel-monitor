@@ -19,6 +19,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import urllib.request
 
 from config import ScraperConfig, load_local_env
@@ -34,6 +35,45 @@ logging.basicConfig(
 logger = logging.getLogger("ReportNotifier")
 
 PUSHPLUS_ENDPOINT = "https://www.pushplus.plus/send"
+
+_KEEP_BOOKING_PARAMS = (
+    "checkin",
+    "checkout",
+    "group_adults",
+    "no_rooms",
+    "group_children",
+    "selected_currency",
+)
+
+
+def _clean_booking_url(raw_url: str | None) -> str:
+    """校验并精简 Booking.com 详情页 URL（保留入住日期/人数等核心参数，去掉超长追踪参数）"""
+    if not raw_url:
+        return ""
+    url = str(raw_url).strip()
+    if not url or url.upper() == "N/A" or not url.startswith(("http://", "https://")):
+        return ""
+
+    parsed = urlparse(url)
+    if "booking.com" not in parsed.netloc.lower():
+        return url
+
+    qs = parse_qs(parsed.query, keep_blank_values=False)
+    kept: dict[str, str] = {}
+    for key in _KEEP_BOOKING_PARAMS:
+        if key in qs and qs[key]:
+            kept[key] = qs[key][0]
+
+    clean_query = urlencode(kept) if kept else ""
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", clean_query, ""))
+
+
+def _format_hotel_link(rec: dict) -> str:
+    """生成推送卡片中的 Booking 酒店详情页直达链接"""
+    booking_url = _clean_booking_url(rec.get("detail_link"))
+    if booking_url:
+        return f"[点击直达 Booking 酒店页面]({booking_url})"
+    return "暂无可用链接"
 
 
 def _effective_rank_score(rec: dict) -> float:
@@ -174,11 +214,14 @@ def build_brief_markdown(db_path: str, cfg: ScraperConfig) -> tuple[str, str, li
         lines.append("## 📉 备选池降价提醒")
         for a in drop_alerts:
             city_cn = cfg.CITY_PROFILES.get(a["city"], {}).get("city_cn", a["city"])
+            booking_url = _clean_booking_url(a.get("detail_link"))
+            hotel_label = f"[{a['hotel_name']}]({booking_url})" if booking_url else a["hotel_name"]
+            nav_suffix = f" 👉 [直达酒店页面]({booking_url})" if booking_url else ""
             lines.append(
-                f"- **{city_cn} · {a['hotel_name']}** ({a['adults']}人)："
+                f"- **{city_cn} · {hotel_label}** ({a['adults']}人)："
                 f"现含税 **¥{a['nightly_price_cny']:.0f}/晚** "
                 f"（较上次 **¥{a['prev_nightly_cny']:.0f}** 立降 **¥{abs(a['price_delta_vs_prev']):.0f}/晚**）"
-                f" 👉 [直达核价]({a['detail_link']})"
+                f"{nav_suffix}"
             )
         lines.append("")
 
@@ -239,13 +282,17 @@ def build_brief_markdown(db_path: str, cfg: ScraperConfig) -> tuple[str, str, li
                 sc_disp = r.get("ai_score") or r.get("value_score") or "-"
                 price_extra = f"（人均¥{pp:.0f}/晚，{r.get('stay_nights', '')}晚含税共¥{total_stay:,.0f}）" if ad == 2 else f"（{r.get('stay_nights', '')}晚含税共¥{total_stay:,.0f}）"
 
+                booking_url = _clean_booking_url(r.get("detail_link"))
+                title_name = f"[{r['hotel_name']}]({booking_url})" if booking_url else r["hotel_name"]
+
                 lines.extend([
-                    f"**TOP {rank_i}｜[{r['hotel_name']}]({r['detail_link']})** `{tag}`",
+                    f"**TOP {rank_i}｜{title_name}** `{tag}`",
                     f"- **价格**：**¥{nightly:,.0f}/晚**{ _format_price_trend(r) } {price_extra}",
                     f"- **口碑与位置**：综合 **{r['review_score']}分** ({rev_cnt_str}) ｜ 推荐度 **{sc_disp}/10** ｜ {dist_str} ｜ {_format_badges(r)}",
                     f"- **房型**：`{r.get('room_type', 'Standard')}`",
                     f"- **👍 亮点**：{r.get('ai_pros') or '位置便利，性价比突出'}",
                     f"- **⚠️ 排雷**：{r.get('ai_cons') or '未检出明显硬伤'}",
+                    f"- **🔗 直达链接**：{_format_hotel_link(r)}",
                     "",
                 ])
 
